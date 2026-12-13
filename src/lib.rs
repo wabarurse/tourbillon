@@ -1,9 +1,15 @@
 pub mod app;
+pub mod config;
 pub(crate) mod discovery;
 pub mod engine;
 pub mod error;
+pub mod gecko;
+pub mod hotkeys;
+pub mod hyper;
 pub mod index;
 pub mod pasteboard;
-pub mod system;
 pub mod shortcuts;
 pub mod snap;
+pub mod spaces;
+pub mod system;
+pub mod window;

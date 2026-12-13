@@ -13,7 +13,7 @@ log = "0.4.34"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSImage"] }
 objc2-application-services = { version = "0.3.2", features = ["HIServices", "AXUIElement", "AXValue", "AXError", "AXConstants", "AXActionConstants", "AXAttributeConstants", "AXRoleConstants"] }
-objc2-core-foundation = { version = "0.3.2", features = ["CFRunLoop", "CFMachPort", "CFString", "CFArray", "CFDictionary", "CFNumber", "CFBase", "CFCGTypes"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFRunLoop", "CFMachPort", "CFString", "CFArray", "CFDictionary", "CFNumber", "CFBase", "CFCGTypes", "block2"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGColor", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow"] }
 objc2-foundation = "0.3.2"
 objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "objc2-core-graphics"] }
