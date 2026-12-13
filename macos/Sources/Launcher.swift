@@ -166,7 +166,10 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     }
 
     func show(_ m: Mode = .search, query q: String = "") {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        // The display with the mouse pointer (the notch lives on the built-in one).
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
+            ?? NSScreen.main ?? NSScreen.screens.first else { return }
         config = Core.config()
         list.browserID = config?.launcher.browser ?? ""
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
