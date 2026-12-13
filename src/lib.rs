@@ -5,3 +5,5 @@ pub mod error;
 pub mod index;
 pub mod pasteboard;
 pub mod system;
+pub mod shortcuts;
+pub mod snap;
