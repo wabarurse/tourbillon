@@ -99,7 +99,7 @@ impl Default for KeysConfig {
     }
 }
 
-/// Gecko's default snap bindings (option = halves/maximize, ctrl+opt =
+/// Default snap bindings, matching the user's Gecko config (option = halves/maximize, ctrl+opt =
 /// thirds, ctrl+opt+shift = desktops, ctrl+opt+cmd = slide).
 pub fn default_snap_shortcuts() -> BTreeMap<SnapAction, Shortcut> {
     use crate::shortcuts::Modifiers as M;

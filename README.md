@@ -35,7 +35,7 @@ This handles most of the "low level" macOS APIs without putting too much stress 
 
 ## Keyboard daemon (`tourbillon-keys`) — app hotkeys, window snapping, hyper key
 
-This fork adds the keyboard features of [Gecko](https://gecko.app) (`app.gecko.Gecko`) as library
+This fork adds the keyboard features of Gecko (`/Applications/gecko.app`, `app.gecko.Gecko`) as library
 modules plus a small daemon, so Gecko can be replaced:
 
 | Module | What it does |
