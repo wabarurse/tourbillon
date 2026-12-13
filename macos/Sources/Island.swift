@@ -22,7 +22,8 @@ struct Notch {
 
     static func of(_ screen: NSScreen) -> Notch {
         let f = screen.frame
-        if screen.safeAreaInsets.top > 0,
+        let forceFake = ProcessInfo.processInfo.environment["TOURBILLON_FAKE_NOTCH"] == "1"
+        if !forceFake, screen.safeAreaInsets.top > 0,
            let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
             let h = screen.safeAreaInsets.top
             let w = f.width - l.width - r.width

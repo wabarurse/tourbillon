@@ -141,6 +141,12 @@ func buildMainMenu() -> NSMenu {
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     editItem.submenu = edit
     main.addItem(editItem)
+    let winItem = NSMenuItem()
+    let win = NSMenu(title: "Window")
+    win.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    win.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    winItem.submenu = win
+    main.addItem(winItem)
     return main
 }
 

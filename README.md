@@ -134,3 +134,69 @@ Permissions are tied to the binary's path/signature: rebuilding may require re-g
 Gecko and `tourbillon-keys` grab the same shortcuts and both remap Caps Lock. Running both means
 double handling (e.g. a window snapped twice, an app toggled twice). Quit Gecko from its menu bar icon
 (and remove it from Login Items) before running the daemon; `run` and `check` warn when Gecko is running.
+
+---
+
+## Tourbillon.app — the launcher (replaces Gecko)
+
+A notch launcher ("Island") plus everything `tourbillon-keys` does (hyper key, ✦ app shortcuts,
+window snapping), in one menu-bar-less app. Swift/AppKit UI (`macos/`) over the Rust core through a
+small C ABI (`src/ffi.rs`, header `macos/tourbillon.h`).
+
+```sh
+scripts/build-app.sh                 # -> build/Tourbillon.app (ad-hoc signed, LSUIElement)
+open build/Tourbillon.app
+```
+
+Optional: `SIGN_IDENTITY="Apple Development: …" scripts/build-app.sh` signs with a real identity so the
+Accessibility permission survives rebuilds (ad-hoc signatures change on every build).
+
+**Panel.** ⌥Space (configurable) toggles it; it grows out of the notch (or a fake notch-shaped tab on
+displays without one). Esc clears the text, then closes. One ranked list:
+
+| Input | Rows |
+|---|---|
+| `github.com`, `https://…`, `localhost:3000` | **Open …** in the browser |
+| `2*21`, `5 km to mi`, `sqrt(2)` | calculator result (fend); ↩ copies it |
+| anything else | apps, system commands (Sleep, Empty Trash…, ↩ twice for the risky ones) and window commands, ranked by the engine + match quality + usage |
+| always last (first if nothing matched) | **Search the web for “…”** |
+| `?term` | exactly one row: Search the web for “term” |
+| `/` | Clipboard, Snapping, Settings… |
+
+⌘↩ searches the web for the text, Tab completes the top app name, ↑↓ select, ⌘, opens Settings,
+⌘⇧V (configurable) opens clipboard history (↩ pastes into the app you were in, ⌘⌫ deletes).
+Snapping commands act on the window that was frontmost before the panel opened.
+
+**Settings** (⚙ in the notch band, ⌘, or `/settings`; double-clicking the app also opens it): General
+(browser, launcher/clipboard hotkeys, Caps Lock as ✦, tap Caps for Esc, launch at login), App Shortcuts,
+Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear). Everything is
+stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in two extra
+sections the daemon ignores:
+
+```toml
+[launcher]
+hotkey = "opt+space"
+clipboard_hotkey = "shift+cmd+v"
+browser = ""                # bundle id; empty = system default
+search_url = "https://www.google.com/search?q=%s"
+launch_at_login = false
+
+[clipboard]
+history = 500               # 0 = unlimited
+skip_concealed = true       # org.nspasteboard.ConcealedType/TransientType
+ignore = ["com.1password.1password", "com.bitwarden.desktop"]
+```
+
+Clipboard history and usage counts live in `~/Library/Application Support/Tourbillon/` (images are kept
+in memory only).
+
+**Keyboard features.** The app starts the same event tap as `tourbillon-keys run`, and also handles the
+launcher hotkeys in it (so `hyper+space` works too). It stays paused while Gecko is running (and resumes
+when Gecko quits), and until Accessibility is granted to Tourbillon.app. Don't run `tourbillon-keys run`
+at the same time. Caps Lock's remap is undone when the app quits.
+
+Testing knobs: `--no-keys` (no tap, no caps remap), `--show[=query]`, `--settings[=tab]`,
+`TOURBILLON_CONFIG=/path/shortcuts.toml`, `TOURBILLON_DATA_DIR=…`, `TOURBILLON_SLOW=8` (slow-motion
+animation), `TOURBILLON_FAKE_NOTCH=1`, `TOURBILLON_REDUCE_MOTION=1`. A running instance also obeys the
+distributed notification `com.wabarurse.tourbillon.command` (`show:<query>`, `clip`, `snap`, `hide`,
+`settings:<tab>`, `reindex`).

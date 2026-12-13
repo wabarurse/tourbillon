@@ -669,6 +669,19 @@ impl Launcher {
 
     /// Run an `app:`/`sys:` row and count the use. Returns false for unknown ids.
     pub fn activate(&mut self, id: &str) -> bool {
+        match self.take_for_activation(id) {
+            Some(item) => {
+                item.call_action();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Count a use of an `app:`/`sys:` row and return its item, so the caller
+    /// can run it after releasing any borrows (system actions may spin a
+    /// nested run loop, and "Quit" terminates the app).
+    pub fn take_for_activation(&mut self, id: &str) -> Option<&'static Item> {
         let idx = if let Some(n) = id.strip_prefix("app:") {
             n.parse::<usize>().ok()
         } else if let Some(name) = id.strip_prefix("sys:") {
@@ -678,13 +691,11 @@ impl Launcher {
         } else {
             None
         };
-        let Some(item) = idx.and_then(|i| self.items.get(i)) else {
-            return false;
-        };
+        let items: &'static [Item] = self.items;
+        let item = idx.and_then(|i| items.get(i))?;
         let name = item.index_for_action().name.to_string();
         self.engine.record_use(&name);
-        item.call_action();
-        true
+        Some(item)
     }
 
     pub fn item_for_id(&self, id: &str) -> Option<&Item> {

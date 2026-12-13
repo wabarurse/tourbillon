@@ -50,7 +50,10 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
 
     private var panelWidth: CGFloat = 400
     private var loggedNotch: NSRect = .zero
-    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            || ProcessInfo.processInfo.environment["TOURBILLON_REDUCE_MOTION"] == "1"
+    }
 
     override init() {
         island = IslandView(content: content)

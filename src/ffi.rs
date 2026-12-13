@@ -17,6 +17,7 @@ use objc2::MainThreadMarker;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::app::Actions;
 use crate::clipboard::{ClipHistory, Watcher, now_secs};
 use crate::config::KeysConfig;
 use crate::gecko::GeckoConfig;
@@ -81,6 +82,9 @@ unsafe fn input(p: *const c_char) -> String {
 }
 
 fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("TOURBILLON_DATA_DIR") {
+        return PathBuf::from(d);
+    }
     crate::config::home_dir()
         .join("Library")
         .join("Application Support")
@@ -360,52 +364,64 @@ pub unsafe extern "C" fn tb_needs_confirmation(id: *const c_char) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_activate(id: *const c_char, pid: i32) -> *mut c_char {
     let id = unsafe { input(id) };
-    let res = with_state(|s| -> Result<Option<String>, String> {
-        if id.starts_with("app:") || id.starts_with("sys:") {
-            if s.launcher.activate(&id) {
-                s.save_usage();
-                Ok(None)
-            } else {
-                Err(format!("unknown item {id}"))
-            }
-        } else if let Some(m) = id.strip_prefix("math:") {
-            let value = m.strip_prefix("approx. ").unwrap_or(m).to_string();
-            PasteboardItem::Text(value.clone()).write_to_clipboard();
-            s.watcher.skip_current();
-            s.history
-                .push(PasteboardItem::Text(value.clone()), None, None, now_secs());
-            s.history_dirty = true;
-            Ok(Some(format!("Copied {value}")))
-        } else if let Some(name) = id.strip_prefix("snap:") {
-            let action: SnapAction = name.parse()?;
-            let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-            if let Some(step) = action.desktop_step() {
-                if step.carries_window {
-                    spaces::slide_window_async(step.right);
-                } else {
-                    spaces::switch_desktop(step.right);
-                }
-                return Ok(None);
-            }
-            if !window::is_trusted() {
-                window::request_trust();
-                return Err("Snapping needs Accessibility permission".into());
-            }
-            let r = if pid > 0 {
-                window::snap_app(action, pid, mtm)
-            } else {
-                window::snap_focused(action, mtm)
-            };
-            r.map(|_| None)
-        } else {
-            Err(format!("can't run {id}"))
-        }
-    })
-    .unwrap_or_else(|| Err("not initialised".into()));
+    let res = activate(&id, pid);
     out_json(&match res {
         Ok(msg) => json!({"ok": true, "message": msg}),
         Err(e) => json!({"ok": false, "message": e}),
     })
+}
+
+/// Runs actions outside the state borrow: AppleScript-based system actions can
+/// spin a nested run loop (timers call back into the core) and "Quit" ends
+/// the process through `applicationWillTerminate` → [`tb_shutdown`].
+fn activate(id: &str, pid: i32) -> Result<Option<String>, String> {
+    if id.starts_with("app:") || id.starts_with("sys:") {
+        let item = with_state(|s| {
+            let item = s.launcher.take_for_activation(id);
+            if item.is_some() {
+                s.save_usage();
+            }
+            item
+        })
+        .flatten()
+        .ok_or_else(|| format!("unknown item {id}"))?;
+        item.call_action();
+        return Ok(None);
+    }
+    if let Some(m) = id.strip_prefix("math:") {
+        let value = m.strip_prefix("approx. ").unwrap_or(m).to_string();
+        PasteboardItem::Text(value.clone()).write_to_clipboard();
+        with_state(|s| {
+            s.watcher.skip_current();
+            s.history
+                .push(PasteboardItem::Text(value.clone()), None, None, now_secs());
+            s.history_dirty = true;
+        });
+        return Ok(Some(format!("Copied {value}")));
+    }
+    if let Some(name) = id.strip_prefix("snap:") {
+        let action: SnapAction = name.parse()?;
+        let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+        if let Some(step) = action.desktop_step() {
+            if step.carries_window {
+                spaces::slide_window_async(step.right);
+            } else {
+                spaces::switch_desktop(step.right);
+            }
+            return Ok(None);
+        }
+        if !window::is_trusted() {
+            window::request_trust();
+            return Err("Snapping needs Accessibility permission".into());
+        }
+        let r = if pid > 0 {
+            window::snap_app(action, pid, mtm)
+        } else {
+            window::snap_focused(action, mtm)
+        };
+        return r.map(|_| None);
+    }
+    Err(format!("can't run {id}"))
 }
 
 /// Window commands for the Snapping list / settings tab.
