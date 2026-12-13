@@ -209,7 +209,10 @@ mod tests {
     fn converts_to_keys_config() {
         let cfg = GeckoConfig::from_json(SAMPLE).unwrap().to_keys_config();
         assert_eq!(cfg.apps[0].shortcut.unwrap().to_string(), "hyper+g");
-        assert_eq!(cfg.apps[0].path.as_deref(), Some("/Applications/ChatGPT.app"));
+        assert_eq!(
+            cfg.apps[0].path.as_deref(),
+            Some("/Applications/ChatGPT.app")
+        );
         assert_eq!(cfg.apps[1].shortcut, None);
         // "teleport" is unknown and skipped.
         assert_eq!(cfg.snap.len(), 5);

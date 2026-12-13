@@ -284,9 +284,9 @@ pub fn key_code(name: &str) -> Option<u16> {
 
 /// True for F1–F20 (these can be bound without modifiers).
 pub fn is_function_key(code: u16) -> bool {
-    KEY_NAMES
-        .iter()
-        .any(|(c, n)| *c == code && n.starts_with('f') && n.len() > 1 && n[1..].parse::<u8>().is_ok())
+    KEY_NAMES.iter().any(|(c, n)| {
+        *c == code && n.starts_with('f') && n.len() > 1 && n[1..].parse::<u8>().is_ok()
+    })
 }
 
 /// A key code plus modifiers.
@@ -418,8 +418,14 @@ mod tests {
         let cases = [
             (Shortcut::new(5, Modifiers::HYPER), "hyper+g"),
             (Shortcut::new(0, Modifiers::OPTION), "opt+a"),
-            (Shortcut::new(123, Modifiers::from_bits(7)), "ctrl+opt+shift+left"),
-            (Shortcut::new(124, Modifiers::from_bits(11)), "ctrl+opt+cmd+right"),
+            (
+                Shortcut::new(123, Modifiers::from_bits(7)),
+                "ctrl+opt+shift+left",
+            ),
+            (
+                Shortcut::new(124, Modifiers::from_bits(11)),
+                "ctrl+opt+cmd+right",
+            ),
             (Shortcut::new(122, Modifiers::NONE), "f1"),
             (Shortcut::new(24, Modifiers::COMMAND), "cmd+="),
             (Shortcut::new(250, Modifiers::COMMAND), "cmd+key250"),

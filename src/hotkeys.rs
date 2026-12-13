@@ -461,7 +461,10 @@ mod tests {
     #[test]
     fn caps_plus_key_opens_app() {
         let mut p = KeyProcessor::new(&config());
-        assert_eq!(p.process(ev(KeyDown, keycode::F18, 0), NONE), Outcome::Swallow);
+        assert_eq!(
+            p.process(ev(KeyDown, keycode::F18, 0), NONE),
+            Outcome::Swallow
+        );
         assert_eq!(
             p.process(ev(KeyDown, 5, 0), NONE),
             Outcome::Run(HotkeyAction::OpenApp(0))
@@ -471,7 +474,10 @@ mod tests {
         rep.autorepeat = true;
         assert_eq!(p.process(rep, NONE), Outcome::Swallow);
         // Releasing caps first still swallows the matching key-up.
-        assert_eq!(p.process(ev(KeyUp, keycode::F18, 0), NONE), Outcome::Swallow);
+        assert_eq!(
+            p.process(ev(KeyUp, keycode::F18, 0), NONE),
+            Outcome::Swallow
+        );
         assert_eq!(p.process(ev(KeyUp, 5, 0), NONE), Outcome::Swallow);
         // Plain g passes.
         assert_eq!(p.process(ev(KeyDown, 5, 0), NONE), Outcome::Pass);
@@ -506,7 +512,10 @@ mod tests {
             p.process(ev(KeyDown, 0, CG_FLAG_OPTION), NONE),
             Outcome::Run(HotkeyAction::Snap(SnapAction::LeftHalf))
         );
-        assert_eq!(p.process(ev(KeyUp, 0, CG_FLAG_OPTION), NONE), Outcome::Swallow);
+        assert_eq!(
+            p.process(ev(KeyUp, 0, CG_FLAG_OPTION), NONE),
+            Outcome::Swallow
+        );
         // opt+a with extra shift is not bound.
         assert_eq!(
             p.process(ev(KeyDown, 0, CG_FLAG_OPTION | 0x2_0000), NONE),
@@ -543,7 +552,11 @@ mod tests {
     fn fn_caps_and_disabled() {
         let mut p = KeyProcessor::new(&config());
         p.process(
-            ev(FlagsChanged, keycode::FUNCTION, crate::shortcuts::CG_FLAG_FN),
+            ev(
+                FlagsChanged,
+                keycode::FUNCTION,
+                crate::shortcuts::CG_FLAG_FN,
+            ),
             NONE,
         );
         assert_eq!(
@@ -555,7 +568,10 @@ mod tests {
         cfg.enabled = false;
         let mut p = KeyProcessor::new(&cfg);
         assert_eq!(p.process(ev(KeyDown, keycode::F18, 0), NONE), Outcome::Pass);
-        assert_eq!(p.process(ev(KeyDown, 0, CG_FLAG_OPTION), NONE), Outcome::Pass);
+        assert_eq!(
+            p.process(ev(KeyDown, 0, CG_FLAG_OPTION), NONE),
+            Outcome::Pass
+        );
     }
 
     #[test]

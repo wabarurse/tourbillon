@@ -116,7 +116,12 @@ impl Element {
         ok.then_some(out)
     }
 
-    fn set_value<T>(&self, name: &'static str, ty: AXValueType, mut value: T) -> Result<(), AXError> {
+    fn set_value<T>(
+        &self,
+        name: &'static str,
+        ty: AXValueType,
+        mut value: T,
+    ) -> Result<(), AXError> {
         // SAFETY: `value` has the layout of `ty`.
         let v = unsafe { AXValue::new(ty, NonNull::from(&mut value).cast::<c_void>()) }
             .ok_or(AXError::Failure)?;
@@ -210,11 +215,11 @@ pub fn snap_focused(action: SnapAction, mtm: MainThreadMarker) -> Result<SnapPla
     let app = Element::application(pid);
     let enhanced = app.bool_attr("AXEnhancedUserInterface") == Some(true);
     if enhanced {
-        let _ = app.set("AXEnhancedUserInterface", &CFBoolean::new(false));
+        let _ = app.set("AXEnhancedUserInterface", CFBoolean::new(false));
     }
     let result = win.set_frame(to);
     if enhanced {
-        let _ = app.set("AXEnhancedUserInterface", &CFBoolean::new(true));
+        let _ = app.set("AXEnhancedUserInterface", CFBoolean::new(true));
     }
     result.map_err(|e| format!("AX error {} moving window", e.0))?;
     match win.frame() {

@@ -204,8 +204,7 @@ impl KeysConfig {
         let mut map = HashMap::new();
         for (action, shortcut) in &self.snap {
             if shortcut.is_usable_as_hotkey() {
-                map.entry(*shortcut)
-                    .or_insert(HotkeyAction::Snap(*action));
+                map.entry(*shortcut).or_insert(HotkeyAction::Snap(*action));
             }
         }
         for (i, app) in self.apps.iter().enumerate() {
@@ -227,7 +226,10 @@ impl KeysConfig {
         }
         for app in &self.apps {
             if let Some(s) = app.shortcut {
-                owners.entry(s).or_default().push(format!("app {}", app.name));
+                owners
+                    .entry(s)
+                    .or_default()
+                    .push(format!("app {}", app.name));
             }
         }
         owners

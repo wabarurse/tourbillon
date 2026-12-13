@@ -527,7 +527,10 @@ mod tests {
         // Primary 1512x982. A 1920x1080 external display above-right of it,
         // as AppKit reports it (bottom-left origin, y up).
         let appkit = Rect::new(1512.0, 500.0, 1920.0, 1080.0);
-        assert_eq!(flip(appkit, 982.0), Rect::new(1512.0, -598.0, 1920.0, 1080.0));
+        assert_eq!(
+            flip(appkit, 982.0),
+            Rect::new(1512.0, -598.0, 1920.0, 1080.0)
+        );
         // The primary screen maps to itself.
         let primary = Rect::new(0.0, 0.0, 1512.0, 982.0);
         assert_eq!(flip(primary, 982.0), primary);

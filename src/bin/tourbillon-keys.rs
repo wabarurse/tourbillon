@@ -214,7 +214,10 @@ fn cmd_check(args: Args, mtm: MainThreadMarker) -> Result<(), String> {
             "no"
         }
     );
-    println!("caps lock -> F18 now:   {}", yes(hyper::caps_remap_active()));
+    println!(
+        "caps lock -> F18 now:   {}",
+        yes(hyper::caps_remap_active())
+    );
     println!("hyper key:              {}", yes(cfg.hyper_key));
     println!("\napp hotkeys:");
     for app in &cfg.apps {

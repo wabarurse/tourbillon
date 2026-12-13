@@ -164,8 +164,11 @@ mod iokit {
             selector: i32,
             state: *mut bool,
         ) -> KernReturn;
-        pub fn IOHIDSetModifierLockState(handle: IoObject, selector: i32, state: bool)
-        -> KernReturn;
+        pub fn IOHIDSetModifierLockState(
+            handle: IoObject,
+            selector: i32,
+            state: bool,
+        ) -> KernReturn;
     }
 }
 
@@ -343,9 +346,15 @@ mod tests {
     #[test]
     fn caps_held_adds_hyper() {
         let mut h = HyperState::new(true, false);
-        assert_eq!(h.handle(KeyDown, keycode::F18, 0, false), HyperOutcome::Swallow);
+        assert_eq!(
+            h.handle(KeyDown, keycode::F18, 0, false),
+            HyperOutcome::Swallow
+        );
         assert!(h.is_held());
-        assert_eq!(h.handle(KeyDown, keycode::F18, 0, true), HyperOutcome::Swallow);
+        assert_eq!(
+            h.handle(KeyDown, keycode::F18, 0, true),
+            HyperOutcome::Swallow
+        );
         assert_eq!(
             h.handle(KeyDown, 5, 0, false),
             HyperOutcome::Continue {
@@ -358,7 +367,10 @@ mod tests {
                 flags: CG_FLAGS_HYPER
             }
         );
-        assert_eq!(h.handle(KeyUp, keycode::F18, 0, false), HyperOutcome::Swallow);
+        assert_eq!(
+            h.handle(KeyUp, keycode::F18, 0, false),
+            HyperOutcome::Swallow
+        );
         assert!(!h.is_held());
         assert_eq!(
             h.handle(KeyDown, 5, CG_FLAG_COMMAND, false),
@@ -379,11 +391,17 @@ mod tests {
         // Not alone: no escape.
         h.handle(KeyDown, keycode::F18, 0, false);
         h.handle(KeyDown, 0, 0, false);
-        assert_eq!(h.handle(KeyUp, keycode::F18, 0, false), HyperOutcome::Swallow);
+        assert_eq!(
+            h.handle(KeyUp, keycode::F18, 0, false),
+            HyperOutcome::Swallow
+        );
 
         let mut h = HyperState::new(true, false);
         h.handle(KeyDown, keycode::F18, 0, false);
-        assert_eq!(h.handle(KeyUp, keycode::F18, 0, false), HyperOutcome::Swallow);
+        assert_eq!(
+            h.handle(KeyUp, keycode::F18, 0, false),
+            HyperOutcome::Swallow
+        );
     }
 
     #[test]
@@ -407,7 +425,10 @@ mod tests {
             HyperOutcome::Swallow
         );
         h.handle(FlagsChanged, keycode::FUNCTION, 0, false);
-        assert_eq!(h.handle(KeyDown, keycode::F18, 0, false), HyperOutcome::Swallow);
+        assert_eq!(
+            h.handle(KeyDown, keycode::F18, 0, false),
+            HyperOutcome::Swallow
+        );
         assert!(h.is_held());
     }
 
