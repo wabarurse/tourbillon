@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::thread;
 
@@ -70,6 +70,9 @@ pub struct KeyProcessor {
     swallowed: HashSet<u16>,
     /// Keys whose key-down was rewritten by an alias.
     aliased: HashMap<u16, Shortcut>,
+    /// While true (a shortcut recorder is active) bindings and aliases are
+    /// ignored; the hyper key still works so `caps+x` can be recorded.
+    pub recording: bool,
 }
 
 impl KeyProcessor {
@@ -85,7 +88,20 @@ impl KeyProcessor {
                 .collect(),
             swallowed: HashSet::new(),
             aliased: HashMap::new(),
+            recording: false,
         }
+    }
+
+    /// Add bindings owned by the embedding app. Config bindings win on clashes.
+    pub fn with_external(mut self, extra: &[(Shortcut, u32)]) -> Self {
+        for (shortcut, id) in extra {
+            if shortcut.is_usable_as_hotkey() {
+                self.bindings
+                    .entry(*shortcut)
+                    .or_insert(HotkeyAction::External(*id));
+            }
+        }
+        self
     }
 
     /// Decide what to do with `ev`. `frontmost` returns the bundle id of the
@@ -122,6 +138,7 @@ impl KeyProcessor {
                 }
                 changed(ev.key_code, flags)
             }
+            KeyEventKind::KeyDown if self.recording => changed(ev.key_code, flags),
             KeyEventKind::KeyDown => {
                 let shortcut = Shortcut::new(ev.key_code, Modifiers::from_cg_flags(flags));
                 if let Some(action) = self.bindings.get(&shortcut) {
@@ -195,8 +212,16 @@ pub fn perform(action: &HotkeyAction, config: &KeysConfig, mtm: MainThreadMarker
             }
         }
         HotkeyAction::Snap(snap) => perform_snap(*snap, mtm, dry_run),
+        HotkeyAction::External(id) => {
+            if let Some(cb) = EXTERNAL_CALLBACK.get() {
+                cb(*id);
+            }
+        }
     }
 }
+
+static EXTERNAL_CALLBACK: std::sync::OnceLock<Box<dyn Fn(u32) + Send + Sync>> =
+    std::sync::OnceLock::new();
 
 /// Run one snap action on the focused window.
 pub fn perform_snap(action: SnapAction, mtm: MainThreadMarker, dry_run: bool) {
@@ -225,7 +250,6 @@ pub fn perform_snap(action: SnapAction, mtm: MainThreadMarker, dry_run: bool) {
 /// `CFRunLoop` is thread safe for `perform_block`/`wake_up`, which is all
 /// the tap thread does with the main run loop.
 struct SendRunLoop(CFRetained<CFRunLoop>);
-// SAFETY: see above; CFRunLoop references may be used from any thread.
 unsafe impl Send for SendRunLoop {}
 
 impl SendRunLoop {
@@ -234,12 +258,19 @@ impl SendRunLoop {
     }
 }
 
-struct TapContext {
+/// State shared between the tap thread and the [`Daemon`] handle.
+struct TapShared {
     processor: KeyProcessor,
-    tap: Option<CFRetained<CFMachPort>>,
-    main_loop: CFRetained<CFRunLoop>,
     config: Arc<KeysConfig>,
     dry_run: bool,
+    /// False once the daemon was stopped: every event passes untouched.
+    active: bool,
+}
+
+struct TapContext {
+    shared: Arc<Mutex<TapShared>>,
+    tap: Option<CFRetained<CFMachPort>>,
+    main_loop: CFRetained<CFRunLoop>,
 }
 
 fn event_mask(types: &[CGEventType]) -> CGEventMask {
@@ -252,16 +283,17 @@ unsafe extern "C-unwind" fn tap_callback(
     event: NonNull<CGEvent>,
     user_info: *mut c_void,
 ) -> *mut CGEvent {
-    // SAFETY: user_info is the leaked TapContext, only used on the tap thread.
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
     let ev_ptr = event.as_ptr();
-    // SAFETY: the event is valid for the duration of the callback.
     let e = unsafe { event.as_ref() };
 
     if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
-        warn!("event tap was disabled ({}), re-enabling", ty.0);
-        if let Some(tap) = &ctx.tap {
-            CGEvent::tap_enable(tap, true);
+        let active = ctx.shared.lock().map(|s| s.active).unwrap_or(false);
+        if active {
+            warn!("event tap was disabled ({}), re-enabling", ty.0);
+            if let Some(tap) = &ctx.tap {
+                CGEvent::tap_enable(tap, true);
+            }
         }
         return ev_ptr;
     }
@@ -288,7 +320,16 @@ unsafe extern "C-unwind" fn tap_callback(
             .and_then(|a| a.bundleIdentifier())
             .map(|b| b.to_string())
     };
-    let outcome = ctx.processor.process(ev, &frontmost);
+    let Ok(mut shared) = ctx.shared.lock() else {
+        return ev_ptr;
+    };
+    if !shared.active {
+        return ev_ptr;
+    }
+    let outcome = shared.processor.process(ev, &frontmost);
+    let dry_run = shared.dry_run;
+    let config = shared.config.clone();
+    drop(shared);
     if outcome != Outcome::Pass {
         debug!("{ev:?} -> {outcome:?}");
     }
@@ -305,7 +346,7 @@ unsafe extern "C-unwind" fn tap_callback(
         }
         Outcome::Swallow => std::ptr::null_mut(),
         Outcome::ToggleCapsLock => {
-            if ctx.dry_run {
+            if dry_run {
                 info!("[dry-run] would toggle caps lock");
             } else {
                 info!("caps lock {:?}", hyper::toggle_caps_lock());
@@ -317,13 +358,10 @@ unsafe extern "C-unwind" fn tap_callback(
             std::ptr::null_mut()
         }
         Outcome::Run(action) => {
-            let config = ctx.config.clone();
-            let dry_run = ctx.dry_run;
             let block = RcBlock::new(move || {
                 let mtm = MainThreadMarker::new().expect("runs on the main run loop");
                 perform(&action, &config, mtm, dry_run);
             });
-            // SAFETY: the block is 'static and only touches owned data.
             unsafe {
                 ctx.main_loop
                     .perform_block(kCFRunLoopCommonModes.map(|m| m.as_ref()), Some(&block));
@@ -345,81 +383,148 @@ pub enum DaemonError {
     NotMainThread,
 }
 
-/// Install the event tap and run forever (until the process is stopped).
-///
-/// With `dry_run`, actions are logged instead of performed (snaps print the
-/// frame they would set), and caps lock is not remapped.
+/// A running keyboard tap. Actions run on the main run loop, so the main
+/// thread must run it (`CFRunLoop::run()` or an `NSApplication`).
+pub struct Daemon {
+    shared: Arc<Mutex<TapShared>>,
+    tap_loop: CFRetained<CFRunLoop>,
+    extra: Vec<(Shortcut, u32)>,
+}
+
+impl Daemon {
+    /// Install the tap on a background thread. `extra` are bindings owned by
+    /// the caller; when one fires, `on_external(id)` runs on the main thread.
+    /// The callback is registered once per process (later ones are ignored).
+    pub fn start(
+        config: KeysConfig,
+        extra: Vec<(Shortcut, u32)>,
+        on_external: Option<Box<dyn Fn(u32) + Send + Sync>>,
+        dry_run: bool,
+    ) -> Result<Daemon, DaemonError> {
+        let _mtm = MainThreadMarker::new().ok_or(DaemonError::NotMainThread)?;
+        if let Some(cb) = on_external {
+            let _ = EXTERNAL_CALLBACK.set(cb);
+        }
+        for c in config.conflicts() {
+            warn!(
+                "{} is bound more than once: {} (the first one wins)",
+                c.shortcut,
+                c.owners.join(", ")
+            );
+        }
+        let shared = Arc::new(Mutex::new(TapShared {
+            processor: KeyProcessor::new(&config).with_external(&extra),
+            config: Arc::new(config),
+            dry_run,
+            active: true,
+        }));
+        let main_loop = SendRunLoop(CFRunLoop::main().expect("main run loop"));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let tap_shared = shared.clone();
+        thread::Builder::new()
+            .name("tourbillon-keys-tap".into())
+            .spawn(move || {
+                let main_loop = main_loop.into_inner();
+                // Leaked on purpose: the tap callback may run until the thread ends.
+                let ctx = Box::into_raw(Box::new(TapContext {
+                    shared: tap_shared,
+                    tap: None,
+                    main_loop,
+                }));
+                let mask = event_mask(&[
+                    CGEventType::KeyDown,
+                    CGEventType::KeyUp,
+                    CGEventType::FlagsChanged,
+                ]);
+                let tap = unsafe {
+                    CGEvent::tap_create(
+                        CGEventTapLocation::SessionEventTap,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::Default,
+                        mask,
+                        Some(tap_callback),
+                        ctx.cast(),
+                    )
+                };
+                let Some(tap) = tap else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                let rl = CFRunLoop::current().expect("tap thread run loop");
+                rl.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+                CGEvent::tap_enable(&tap, true);
+                unsafe { (*ctx).tap = Some(tap.clone()) };
+                let _ = ready_tx.send(Some(SendRunLoop(rl)));
+                CFRunLoop::run();
+                CGEvent::tap_enable(&tap, false);
+                CFMachPort::invalidate(&tap);
+                info!("keyboard tap stopped");
+            })
+            .expect("spawn tap thread");
+
+        let Some(tap_loop) = ready_rx.recv().ok().flatten() else {
+            return Err(DaemonError::TapFailed);
+        };
+        let daemon = Daemon {
+            shared,
+            tap_loop: tap_loop.into_inner(),
+            extra,
+        };
+        if let Ok(s) = daemon.shared.lock() {
+            info!(
+                "keyboard tap running: {} bindings, hyper key {}{}",
+                s.config.bindings().len(),
+                if s.config.hyper_key { "on" } else { "off" },
+                if dry_run { " (dry run)" } else { "" }
+            );
+        }
+        Ok(daemon)
+    }
+
+    /// Swap in a new config (and caller bindings, if given).
+    pub fn update(&mut self, config: KeysConfig, extra: Option<Vec<(Shortcut, u32)>>) {
+        if let Some(extra) = extra {
+            self.extra = extra;
+        }
+        if let Ok(mut s) = self.shared.lock() {
+            let recording = s.processor.recording;
+            s.processor = KeyProcessor::new(&config).with_external(&self.extra);
+            s.processor.recording = recording;
+            s.config = Arc::new(config);
+        }
+    }
+
+    /// Ignore bindings while a shortcut recorder is active.
+    pub fn set_recording(&self, recording: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.processor.recording = recording;
+        }
+    }
+
+    /// Remove the tap. Events pass untouched from now on.
+    pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.active = false;
+        }
+        self.tap_loop.stop();
+    }
+}
+
 pub fn run(config: KeysConfig, dry_run: bool) -> Result<(), DaemonError> {
-    let _mtm = MainThreadMarker::new().ok_or(DaemonError::NotMainThread)?;
-    for c in config.conflicts() {
-        warn!(
-            "{} is bound more than once: {} (the first one wins)",
-            c.shortcut,
-            c.owners.join(", ")
-        );
-    }
-    let config = Arc::new(config);
-    let main_loop = SendRunLoop(CFRunLoop::main().expect("main run loop"));
-    let (ready_tx, ready_rx) = mpsc::channel();
-
-    let tap_config = config.clone();
-    thread::Builder::new()
-        .name("tourbillon-keys-tap".into())
-        .spawn(move || {
-            let main_loop = main_loop.into_inner();
-            let ctx = Box::into_raw(Box::new(TapContext {
-                processor: KeyProcessor::new(&tap_config),
-                tap: None,
-                main_loop,
-                config: tap_config,
-                dry_run,
-            }));
-            let mask = event_mask(&[
-                CGEventType::KeyDown,
-                CGEventType::KeyUp,
-                CGEventType::FlagsChanged,
-            ]);
-            // SAFETY: ctx lives for the rest of the process.
-            let tap = unsafe {
-                CGEvent::tap_create(
-                    CGEventTapLocation::SessionEventTap,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    mask,
-                    Some(tap_callback),
-                    ctx.cast(),
-                )
-            };
-            let Some(tap) = tap else {
-                let _ = ready_tx.send(false);
-                return;
-            };
-            let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
-                let _ = ready_tx.send(false);
-                return;
-            };
-            let rl = CFRunLoop::current().expect("tap thread run loop");
-            // SAFETY: kCFRunLoopCommonModes is a valid static mode.
-            rl.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-            CGEvent::tap_enable(&tap, true);
-            // SAFETY: still only used from this thread.
-            unsafe { (*ctx).tap = Some(tap) };
-            let _ = ready_tx.send(true);
-            CFRunLoop::run();
-        })
-        .expect("spawn tap thread");
-
-    if !ready_rx.recv().unwrap_or(false) {
-        return Err(DaemonError::TapFailed);
-    }
-    info!(
-        "tourbillon-keys running: {} bindings, hyper key {}{}",
-        config.bindings().len(),
-        if config.hyper_key { "on" } else { "off" },
-        if dry_run { " (dry run)" } else { "" }
-    );
+    let daemon = Daemon::start(config, Vec::new(), None, dry_run)?;
     CFRunLoop::run();
     error!("main run loop exited");
+    drop(daemon);
     Ok(())
 }
 

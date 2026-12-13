@@ -143,6 +143,7 @@ impl GeckoConfig {
                     })
                 })
                 .collect(),
+            ..KeysConfig::default()
         }
     }
 }

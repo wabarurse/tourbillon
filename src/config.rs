@@ -83,6 +83,97 @@ pub struct KeysConfig {
     pub apps: Vec<AppHotkey>,
     #[serde(default)]
     pub aliases: Vec<KeyAlias>,
+    /// Settings of the Tourbillon.app launcher (ignored by `tourbillon-keys`).
+    #[serde(default)]
+    pub launcher: LauncherConfig,
+    /// Clipboard history settings of the Tourbillon.app launcher.
+    #[serde(default)]
+    pub clipboard: ClipboardConfig,
+}
+
+fn default_launcher_hotkey() -> Shortcut {
+    "opt+space".parse().expect("valid shortcut")
+}
+
+fn default_clipboard_hotkey() -> Shortcut {
+    "cmd+shift+v".parse().expect("valid shortcut")
+}
+
+fn default_search_url() -> String {
+    "https://www.google.com/search?q=%s".into()
+}
+
+fn default_history() -> usize {
+    500
+}
+
+/// Apps whose copies are never recorded by default (password managers).
+pub fn default_clipboard_ignore() -> Vec<String> {
+    [
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.apple.keychainaccess",
+        "com.bitwarden.desktop",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// `[launcher]`: the launcher panel (Tourbillon.app).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    /// Toggles the launcher panel.
+    #[serde(default = "default_launcher_hotkey")]
+    pub hotkey: Shortcut,
+    /// Opens the launcher straight into clipboard history.
+    #[serde(default = "default_clipboard_hotkey")]
+    pub clipboard_hotkey: Shortcut,
+    /// Bundle id of the browser used for URLs and web searches; empty = the
+    /// system default browser.
+    #[serde(default)]
+    pub browser: String,
+    /// Web search URL; `%s` is replaced by the URL-encoded query.
+    #[serde(default = "default_search_url")]
+    pub search_url: String,
+    #[serde(default)]
+    pub launch_at_login: bool,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: default_launcher_hotkey(),
+            clipboard_hotkey: default_clipboard_hotkey(),
+            browser: String::new(),
+            search_url: default_search_url(),
+            launch_at_login: false,
+        }
+    }
+}
+
+/// `[clipboard]`: clipboard history (Tourbillon.app).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardConfig {
+    /// Number of items kept; 0 = unlimited.
+    #[serde(default = "default_history")]
+    pub history: usize,
+    /// Skip items marked concealed/transient (password managers do this).
+    #[serde(default = "default_true")]
+    pub skip_concealed: bool,
+    /// Bundle ids of apps whose copies are not recorded.
+    #[serde(default = "default_clipboard_ignore")]
+    pub ignore: Vec<String>,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            history: default_history(),
+            skip_concealed: true,
+            ignore: default_clipboard_ignore(),
+        }
+    }
 }
 
 impl Default for KeysConfig {
@@ -95,6 +186,8 @@ impl Default for KeysConfig {
             snap: default_snap_shortcuts(),
             apps: Vec::new(),
             aliases: Vec::new(),
+            launcher: LauncherConfig::default(),
+            clipboard: ClipboardConfig::default(),
         }
     }
 }
@@ -135,6 +228,9 @@ pub enum HotkeyAction {
     Snap(SnapAction),
     /// Index into [`KeysConfig::apps`].
     OpenApp(usize),
+    /// A binding owned by the embedding app (e.g. the launcher hotkey); the
+    /// id is passed to the callback given to [`crate::hotkeys::Daemon::start`].
+    External(u32),
 }
 
 /// Two or more bindings on the same shortcut.
@@ -327,6 +423,32 @@ mod tests {
         let c = cfg.conflicts();
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].owners, vec!["snap.left_half", "app Clash"]);
+    }
+
+    #[test]
+    fn launcher_sections_default_and_roundtrip() {
+        // A daemon-only file (no [launcher]/[clipboard]) still loads.
+        let cfg = KeysConfig::from_toml("enabled = true\n").unwrap();
+        assert_eq!(cfg.launcher, LauncherConfig::default());
+        assert_eq!(cfg.launcher.hotkey.to_string(), "opt+space");
+        assert_eq!(cfg.launcher.clipboard_hotkey.to_string(), "shift+cmd+v");
+        assert_eq!(cfg.clipboard.history, 500);
+        assert!(cfg.clipboard.skip_concealed);
+
+        let mut cfg = KeysConfig::default();
+        cfg.launcher.browser = "app.zen-browser.zen".into();
+        cfg.launcher.hotkey = "hyper+space".parse().unwrap();
+        cfg.clipboard.history = 0;
+        cfg.clipboard.ignore = vec!["com.tinyspeck.slackmacgap".into()];
+        let text = cfg.to_toml().unwrap();
+        assert!(text.contains("[launcher]"), "{text}");
+        assert!(text.contains("[clipboard]"), "{text}");
+        assert_eq!(KeysConfig::from_toml(&text).unwrap(), cfg);
+
+        // Partial sections fill in the rest.
+        let cfg = KeysConfig::from_toml("[clipboard]\nhistory = 100\n").unwrap();
+        assert_eq!(cfg.clipboard.history, 100);
+        assert_eq!(cfg.clipboard.ignore, default_clipboard_ignore());
     }
 
     #[test]

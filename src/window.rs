@@ -174,7 +174,11 @@ impl Element {
 /// The frontmost app's focused window.
 pub fn focused_window() -> Option<(i32, Element)> {
     let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    let pid = app.processIdentifier();
+    focused_window_of(app.processIdentifier())
+}
+
+/// The focused (or main) window of the app with `pid`.
+pub fn focused_window_of(pid: i32) -> Option<(i32, Element)> {
     let el = Element::application(pid);
     let win = el
         .element("AXFocusedWindow")
@@ -202,6 +206,23 @@ pub fn plan_snap(action: SnapAction, mtm: MainThreadMarker) -> Result<SnapPlan, 
 /// Snap the focused window. Spaces actions are handled by [`crate::spaces`].
 pub fn snap_focused(action: SnapAction, mtm: MainThreadMarker) -> Result<SnapPlan, String> {
     let (pid, win) = focused_window().ok_or("no focused window (is Accessibility granted?)")?;
+    snap_window(action, pid, win, mtm)
+}
+
+/// Snap the focused window of the app with `pid` (e.g. the app that was
+/// frontmost before the launcher opened).
+pub fn snap_app(action: SnapAction, pid: i32, mtm: MainThreadMarker) -> Result<SnapPlan, String> {
+    let (pid, win) =
+        focused_window_of(pid).ok_or("no focused window (is Accessibility granted?)")?;
+    snap_window(action, pid, win, mtm)
+}
+
+fn snap_window(
+    action: SnapAction,
+    pid: i32,
+    win: Element,
+    mtm: MainThreadMarker,
+) -> Result<SnapPlan, String> {
     let from = win.frame().ok_or("couldn't read the window frame")?;
     let to = snap::target_frame(action, from, &screens(mtm))
         .ok_or_else(|| format!("{action} has no target on this display layout"))?;
