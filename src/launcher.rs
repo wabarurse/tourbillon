@@ -264,7 +264,10 @@ pub fn detect_url(q: &str) -> Option<String> {
     // scheme://anything
     if let Some((scheme, rest)) = s.split_once("://") {
         let ok = !rest.is_empty()
-            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c));
@@ -290,9 +293,9 @@ pub fn detect_url(q: &str) -> Option<String> {
         return None;
     }
     let tld = labels[labels.len() - 1];
-    let labels_ok = labels[..labels.len() - 1].iter().all(|l| {
-        !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    });
+    let labels_ok = labels[..labels.len() - 1]
+        .iter()
+        .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     if labels_ok && TLDS.contains(&tld) {
         return Some(format!("https://{s}"));
     }
@@ -589,11 +592,19 @@ impl Launcher {
         let mut rows = Vec::new();
         let url = detect_url(q);
         if let Some(url) = &url {
-            let mut r = Row::new(format!("url:{url}"), "url", format!("Open {}", display_url(url)));
+            let mut r = Row::new(
+                format!("url:{url}"),
+                "url",
+                format!("Open {}", display_url(url)),
+            );
             r.path = None;
             rows.push(r);
         }
-        let math = if url.is_none() { evaluate_math(q) } else { None };
+        let math = if url.is_none() {
+            evaluate_math(q)
+        } else {
+            None
+        };
         if let Some(m) = &math {
             rows.push(Row::new(format!("math:{m}"), "math", m.clone()));
         }
@@ -619,7 +630,9 @@ impl Launcher {
                 }
             };
             if let Item::App(a) = item
-                && top_app.as_ref().is_none_or(|t| (strong, score) > (t.1, t.0))
+                && top_app
+                    .as_ref()
+                    .is_none_or(|t| (strong, score) > (t.1, t.0))
             {
                 top_app = Some((score, strong, a.name.clone()));
             }
@@ -690,10 +703,7 @@ fn app_keys(app: &App, cfg: &KeysConfig) -> Vec<String> {
     let path = app.path.to_string_lossy();
     cfg.apps
         .iter()
-        .find(|h| {
-            h.path.as_deref() == Some(&*path)
-                || h.name.eq_ignore_ascii_case(&app.name)
-        })
+        .find(|h| h.path.as_deref() == Some(&*path) || h.name.eq_ignore_ascii_case(&app.name))
         .and_then(|h| h.shortcut)
         .map(|s| shortcut_glyphs(&s))
         .unwrap_or_default()
@@ -713,8 +723,17 @@ mod tests {
 
     fn launcher() -> Launcher {
         let mut items: Vec<Item> = [
-            "Slack", "Safari", "Spotify", "System Settings", "Claude", "ChatGPT", "Calendar",
-            "Calculator", "Zen", "Xcode", "Visual Studio Code",
+            "Slack",
+            "Safari",
+            "Spotify",
+            "System Settings",
+            "Claude",
+            "ChatGPT",
+            "Calendar",
+            "Calculator",
+            "Zen",
+            "Xcode",
+            "Visual Studio Code",
         ]
         .into_iter()
         .map(app)
@@ -729,7 +748,10 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(detect_url("github.com").as_deref(), Some("https://github.com"));
+        assert_eq!(
+            detect_url("github.com").as_deref(),
+            Some("https://github.com")
+        );
         assert_eq!(
             detect_url("github.com/wabarurse/tourbillon").as_deref(),
             Some("https://github.com/wabarurse/tourbillon")
@@ -738,8 +760,14 @@ mod tests {
             detect_url("https://example.org/x?y").as_deref(),
             Some("https://example.org/x?y")
         );
-        assert_eq!(detect_url("localhost:3000").as_deref(), Some("http://localhost:3000"));
-        assert_eq!(detect_url("127.0.0.1:8080/a").as_deref(), Some("http://127.0.0.1:8080/a"));
+        assert_eq!(
+            detect_url("localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            detect_url("127.0.0.1:8080/a").as_deref(),
+            Some("http://127.0.0.1:8080/a")
+        );
         assert_eq!(detect_url("docs.rs").as_deref(), Some("https://docs.rs"));
         assert_eq!(detect_url("slack"), None);
         assert_eq!(detect_url("3.14"), None);
@@ -781,7 +809,10 @@ mod tests {
             shortcut_glyphs(&"cmd+shift+v".parse().unwrap()),
             vec!["⇧", "⌘", "V"]
         );
-        assert_eq!(shortcut_glyphs(&"opt+space".parse().unwrap()), vec!["⌥", "Space"]);
+        assert_eq!(
+            shortcut_glyphs(&"opt+space".parse().unwrap()),
+            vec!["⌥", "Space"]
+        );
         assert_eq!(
             shortcut_glyphs(&"ctrl+opt+shift+left".parse().unwrap()),
             vec!["⌃", "⌥", "⇧", "←"]

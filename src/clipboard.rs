@@ -462,7 +462,12 @@ mod tests {
     fn filter_touch_remove() {
         let mut h = ClipHistory::new(0);
         let a = h.push(text("Hello world"), None, Some("Notes".into()), 1);
-        h.push(PasteboardItem::Urls("https://github.com/".into()), None, None, 2);
+        h.push(
+            PasteboardItem::Urls("https://github.com/".into()),
+            None,
+            None,
+            2,
+        );
         h.push(
             PasteboardItem::Colour(Rgba {
                 r: 1.0,
@@ -497,7 +502,12 @@ mod tests {
             None,
             2,
         );
-        h.push(PasteboardItem::Files(vec!["/tmp/c.pdf".into()]), None, None, 3);
+        h.push(
+            PasteboardItem::Files(vec!["/tmp/c.pdf".into()]),
+            None,
+            None,
+            3,
+        );
         let rows: Vec<ClipRow> = h.entries().map(ClipEntry::row).collect();
         assert_eq!(rows[0].title, "c.pdf");
         assert_eq!(rows[0].path.as_deref(), Some("/tmp/c.pdf"));
@@ -546,7 +556,10 @@ mod tests {
         let back = ClipHistory::load(&path, 10);
         let titles: Vec<String> = back.entries().map(|e| e.title()).collect();
         assert_eq!(titles, ["two", "one"]);
-        assert_eq!(back.entries().nth(1).unwrap().app_name.as_deref(), Some("AB"));
+        assert_eq!(
+            back.entries().nth(1).unwrap().app_name.as_deref(),
+            Some("AB")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

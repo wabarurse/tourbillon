@@ -1,0 +1,625 @@
+//! C ABI used by the Swift/AppKit launcher (`macos/`).
+//!
+//! Every function must be called on the main thread. Strings cross as
+//! NUL-terminated UTF-8; strings returned by Rust must be released with
+//! [`tb_free_string`]. Structured data is JSON.
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
+
+use log::{info, warn};
+use objc2::MainThreadMarker;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::clipboard::{ClipHistory, Watcher, now_secs};
+use crate::config::KeysConfig;
+use crate::gecko::GeckoConfig;
+use crate::hotkeys::Daemon;
+use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
+use crate::pasteboard::PasteboardItem;
+use crate::shortcuts::{CG_FLAG_COMMAND, Modifiers, Shortcut};
+use crate::snap::SnapAction;
+use crate::{hyper, spaces, window};
+
+/// Ids passed to the hotkey callback.
+pub const HOTKEY_LAUNCHER: u32 = 1;
+pub const HOTKEY_CLIPBOARD: u32 = 2;
+
+/// Re-index apps at most this often (on panel open).
+const REINDEX_AFTER: Duration = Duration::from_secs(120);
+
+struct State {
+    config_path: PathBuf,
+    config: KeysConfig,
+    config_error: Option<String>,
+    launcher: Launcher,
+    indexed_at: Instant,
+    usage_path: PathBuf,
+    history: ClipHistory,
+    history_path: PathBuf,
+    history_dirty: bool,
+    watcher: Watcher,
+    daemon: Option<Daemon>,
+    remapped: bool,
+    keys_note: Option<String>,
+    asked_trust: bool,
+    no_keys: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+static HOTKEY_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+fn out(s: impl Into<String>) -> *mut c_char {
+    let s: String = s.into();
+    CString::new(s.replace('\0', ""))
+        .expect("no NUL bytes")
+        .into_raw()
+}
+
+fn out_json<T: Serialize>(v: &T) -> *mut c_char {
+    out(serde_json::to_string(v).unwrap_or_else(|_| "null".into()))
+}
+
+unsafe fn input(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+fn data_dir() -> PathBuf {
+    crate::config::home_dir()
+        .join("Library")
+        .join("Application Support")
+        .join("Tourbillon")
+}
+
+fn config_path() -> PathBuf {
+    std::env::var_os("TOURBILLON_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(KeysConfig::default_path)
+}
+
+/// The config file, else Gecko's settings, else defaults. Nothing is written.
+fn load_config(path: &std::path::Path) -> (KeysConfig, Option<String>) {
+    if path.exists() {
+        return match KeysConfig::load(path) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                warn!("{e}");
+                (KeysConfig::default(), Some(e.to_string()))
+            }
+        };
+    }
+    let gecko = GeckoConfig::default_path();
+    if gecko.exists()
+        && let Ok(g) = GeckoConfig::load(&gecko)
+    {
+        info!("no {}; using Gecko's settings", path.display());
+        return (g.to_keys_config(), None);
+    }
+    (KeysConfig::default(), None)
+}
+
+pub fn gecko_running() -> bool {
+    !objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(
+        &objc2_foundation::NSString::from_str("app.gecko.Gecko"),
+    )
+    .is_empty()
+}
+
+fn extra_bindings(cfg: &KeysConfig) -> Vec<(Shortcut, u32)> {
+    vec![
+        (cfg.launcher.hotkey, HOTKEY_LAUNCHER),
+        (cfg.launcher.clipboard_hotkey, HOTKEY_CLIPBOARD),
+    ]
+}
+
+fn fire_hotkey(id: u32) {
+    let p = HOTKEY_CB.load(Ordering::SeqCst);
+    if !p.is_null() {
+        let f: extern "C" fn(u32) = unsafe { std::mem::transmute(p) };
+        f(id);
+    }
+}
+
+impl State {
+    /// Start, update or stop the keyboard tap to match the config and the
+    /// environment (Gecko running, Accessibility).
+    fn sync_keys(&mut self) {
+        let want = !self.no_keys && self.config.enabled;
+        let blocker = if self.no_keys {
+            Some("Keyboard features disabled (--no-keys)".to_string())
+        } else if !self.config.enabled {
+            Some("Keyboard features are off (enabled = false)".to_string())
+        } else if gecko_running() {
+            Some("Paused while Gecko is running. Quit Gecko to use Tourbillon's hyper key, app shortcuts and snapping.".to_string())
+        } else if !window::is_trusted() {
+            if !self.asked_trust {
+                self.asked_trust = true;
+                window::request_trust();
+            }
+            Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
+        } else {
+            None
+        };
+        if !want || blocker.is_some() {
+            if let Some(d) = self.daemon.take() {
+                d.stop();
+            }
+            // Never undo a remap while Gecko runs: it uses the same mapping.
+            if self.remapped && !gecko_running() {
+                let _ = hyper::set_caps_remap(false);
+            }
+            self.remapped = false;
+            self.keys_note = blocker;
+            return;
+        }
+        if self.config.hyper_key != self.remapped {
+            match hyper::set_caps_remap(self.config.hyper_key) {
+                Ok(()) => self.remapped = self.config.hyper_key,
+                Err(e) => warn!("hidutil: {e}"),
+            }
+        }
+        let extra = extra_bindings(&self.config);
+        if let Some(d) = self.daemon.as_mut() {
+            d.update(self.config.clone(), Some(extra));
+            self.keys_note = None;
+            return;
+        }
+        match Daemon::start(
+            self.config.clone(),
+            extra,
+            Some(Box::new(fire_hotkey)),
+            false,
+        ) {
+            Ok(d) => {
+                self.daemon = Some(d);
+                self.keys_note = None;
+            }
+            Err(e) => {
+                self.keys_note = Some(e.to_string());
+                if self.remapped {
+                    let _ = hyper::set_caps_remap(false);
+                    self.remapped = false;
+                }
+            }
+        }
+    }
+
+    fn status(&self) -> serde_json::Value {
+        json!({
+            "running": self.daemon.is_some(),
+            "note": self.keys_note,
+            "trusted": window::is_trusted(),
+            "gecko_running": gecko_running(),
+            "hyper_remapped": self.remapped,
+            "config_path": self.config_path.to_string_lossy(),
+            "config_exists": self.config_path.exists(),
+            "config_error": self.config_error,
+            "history_count": self.history.len(),
+        })
+    }
+
+    fn save_usage(&self) {
+        let map: &HashMap<String, i32> = self.launcher.engine().ranking();
+        if let Ok(text) = serde_json::to_string(map) {
+            let _ = std::fs::create_dir_all(data_dir());
+            let _ = std::fs::write(&self.usage_path, text);
+        }
+    }
+
+    fn save_history(&mut self) {
+        if self.history_dirty {
+            self.history_dirty = false;
+            if let Err(e) = self.history.save(&self.history_path) {
+                warn!("saving clipboard history: {e}");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ lifecycle
+
+/// Load config, index apps, start clipboard history and (unless `no_keys`)
+/// the keyboard tap. Returns the status JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::default()
+            .default_filter_or("info,tourbillon::engine=warn,tourbillon::app=warn"),
+    )
+    .try_init();
+    let config_path = config_path();
+    let (config, config_error) = load_config(&config_path);
+    let usage_path = data_dir().join("usage.json");
+    let mut launcher = Launcher::index_system();
+    let usage: HashMap<String, i32> = std::fs::read_to_string(&usage_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    launcher
+        .engine_mut()
+        .load_aliases_and_ranking(HashMap::new(), usage);
+    let history_path = data_dir().join("clipboard.json");
+    let history = ClipHistory::load(&history_path, config.clipboard.history);
+    info!(
+        "indexed {} items, {} clipboard entries, config {}",
+        launcher.items().len(),
+        history.len(),
+        config_path.display()
+    );
+    let mut state = State {
+        config_path,
+        config,
+        config_error,
+        launcher,
+        indexed_at: Instant::now(),
+        usage_path,
+        history,
+        history_path,
+        history_dirty: false,
+        watcher: Watcher::new(),
+        daemon: None,
+        remapped: false,
+        keys_note: None,
+        asked_trust: false,
+        no_keys,
+    };
+    state.sync_keys();
+    let status = state.status();
+    STATE.with(|s| *s.borrow_mut() = Some(state));
+    out_json(&status)
+}
+
+/// Stop the tap, undo the caps lock remap, save history.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_shutdown() {
+    with_state(|s| {
+        if let Some(d) = s.daemon.take() {
+            d.stop();
+        }
+        if s.remapped && !gecko_running() {
+            let _ = hyper::set_caps_remap(false);
+            s.remapped = false;
+        }
+        s.history_dirty = true;
+        s.save_history();
+        s.save_usage();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_free_string(s: *mut c_char) {
+    if !s.is_null() {
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_free_bytes(p: *mut u8, len: usize) {
+    if !p.is_null() {
+        drop(unsafe { Vec::from_raw_parts(p, len, len) });
+    }
+}
+
+/// Re-index apps if the last index is older than two minutes (or `force`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_reindex(force: bool) {
+    with_state(|s| {
+        if force || s.indexed_at.elapsed() > REINDEX_AFTER {
+            let ranking = s.launcher.engine().ranking().clone();
+            s.launcher = Launcher::index_system();
+            s.launcher
+                .engine_mut()
+                .load_aliases_and_ranking(HashMap::new(), ranking);
+            s.indexed_at = Instant::now();
+        }
+    });
+}
+
+// ------------------------------------------------------------------ search
+
+/// `{"rows":[…],"completion":"Slack"}` for the search field.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_query(q: *const c_char) -> *mut c_char {
+    let q = unsafe { input(q) };
+    let r = with_state(|s| s.launcher.query(&q, &s.config)).unwrap_or_default();
+    out_json(&r)
+}
+
+/// Whether running the row asks for confirmation first (Shut Down, …).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_needs_confirmation(id: *const c_char) -> bool {
+    let id = unsafe { input(id) };
+    with_state(|s| {
+        matches!(
+            s.launcher.item_for_id(&id),
+            Some(crate::launcher::Item::System(a)) if a.needs_confirmation()
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Run an `app:`, `sys:`, `math:` or `snap:` row. `pid` is the app that was
+/// frontmost before the panel opened (snap target), or 0.
+/// Returns `{"ok":bool,"message":…}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_activate(id: *const c_char, pid: i32) -> *mut c_char {
+    let id = unsafe { input(id) };
+    let res = with_state(|s| -> Result<Option<String>, String> {
+        if id.starts_with("app:") || id.starts_with("sys:") {
+            if s.launcher.activate(&id) {
+                s.save_usage();
+                Ok(None)
+            } else {
+                Err(format!("unknown item {id}"))
+            }
+        } else if let Some(m) = id.strip_prefix("math:") {
+            let value = m.strip_prefix("approx. ").unwrap_or(m).to_string();
+            PasteboardItem::Text(value.clone()).write_to_clipboard();
+            s.watcher.skip_current();
+            s.history
+                .push(PasteboardItem::Text(value.clone()), None, None, now_secs());
+            s.history_dirty = true;
+            Ok(Some(format!("Copied {value}")))
+        } else if let Some(name) = id.strip_prefix("snap:") {
+            let action: SnapAction = name.parse()?;
+            let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+            if let Some(step) = action.desktop_step() {
+                if step.carries_window {
+                    spaces::slide_window_async(step.right);
+                } else {
+                    spaces::switch_desktop(step.right);
+                }
+                return Ok(None);
+            }
+            if !window::is_trusted() {
+                window::request_trust();
+                return Err("Snapping needs Accessibility permission".into());
+            }
+            let r = if pid > 0 {
+                window::snap_app(action, pid, mtm)
+            } else {
+                window::snap_focused(action, mtm)
+            };
+            r.map(|_| None)
+        } else {
+            Err(format!("can't run {id}"))
+        }
+    })
+    .unwrap_or_else(|| Err("not initialised".into()));
+    out_json(&match res {
+        Ok(msg) => json!({"ok": true, "message": msg}),
+        Err(e) => json!({"ok": false, "message": e}),
+    })
+}
+
+/// Window commands for the Snapping list / settings tab.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_snap_list(q: *const c_char) -> *mut c_char {
+    let q = unsafe { input(q) };
+    let rows = with_state(|s| snap_rows(&q, &s.config)).unwrap_or_default();
+    out_json(&rows)
+}
+
+// ------------------------------------------------------------------ clipboard
+
+/// Record the clipboard if it changed; true when history changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_clip_poll() -> bool {
+    with_state(|s| {
+        let changed = s.watcher.poll(&mut s.history, &s.config.clipboard);
+        if changed {
+            s.history_dirty = true;
+        }
+        changed
+    })
+    .unwrap_or(false)
+}
+
+/// Save history if it changed since the last save (call every few seconds).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_clip_save() {
+    with_state(State::save_history);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_clip_list(q: *const c_char) -> *mut c_char {
+    let q = unsafe { input(q) };
+    let rows = with_state(|s| {
+        s.history
+            .filter(&q)
+            .into_iter()
+            .map(|e| e.row())
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    out_json(&rows)
+}
+
+/// Put an entry back on the clipboard (and move it to the top).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_clip_copy(id: u64) -> bool {
+    with_state(|s| {
+        let Some(e) = s.history.get(id) else {
+            return false;
+        };
+        e.item.write_to_clipboard();
+        s.watcher.skip_current();
+        s.history.touch(id, now_secs());
+        s.history_dirty = true;
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_clip_delete(id: u64) -> bool {
+    with_state(|s| {
+        let r = s.history.remove(id);
+        s.history_dirty |= r;
+        r
+    })
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_clip_clear() {
+    with_state(|s| {
+        s.history.clear();
+        s.history_dirty = true;
+        s.save_history();
+    });
+}
+
+/// PNG bytes of an image entry (free with [`tb_free_bytes`]), or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_clip_image(id: u64, len: *mut usize) -> *mut u8 {
+    let bytes = with_state(|s| match s.history.get(id).map(|e| &e.item) {
+        Some(PasteboardItem::Image(b)) => Some(b.clone()),
+        _ => None,
+    })
+    .flatten();
+    match bytes {
+        Some(b) => {
+            let mut b = b.into_boxed_slice();
+            if !len.is_null() {
+                unsafe { *len = b.len() };
+            }
+            let p = b.as_mut_ptr();
+            std::mem::forget(b);
+            p
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Send ⌘V to the frontmost app (needs Accessibility).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_post_paste() {
+    spaces::post_key(9, CG_FLAG_COMMAND);
+}
+
+// ------------------------------------------------------------------ config
+
+/// The whole `shortcuts.toml` as JSON (shortcuts as strings like "hyper+c").
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_config_get() -> *mut c_char {
+    let v = with_state(|s| serde_json::to_value(&s.config).unwrap_or_default()).unwrap_or_default();
+    out_json(&v)
+}
+
+/// Replace the config (JSON in the shape of [`tb_config_get`]), save it to
+/// `shortcuts.toml` and apply it. Returns `{"ok":bool,"message":…}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_config_set(j: *const c_char) -> *mut c_char {
+    let j = unsafe { input(j) };
+    let res = with_state(|s| -> Result<(), String> {
+        let cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        cfg.save(&s.config_path).map_err(|e| e.to_string())?;
+        s.history.set_limit(cfg.clipboard.history);
+        s.config = cfg;
+        s.config_error = None;
+        s.sync_keys();
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("not initialised".into()));
+    out_json(&match res {
+        Ok(()) => json!({"ok": true}),
+        Err(e) => json!({"ok": false, "message": e}),
+    })
+}
+
+/// Keycap glyphs for a shortcut string: `"hyper+c"` → `["✦","C"]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_shortcut_glyphs(s: *const c_char) -> *mut c_char {
+    let s = unsafe { input(s) };
+    let glyphs = s
+        .parse::<Shortcut>()
+        .map(|sc| shortcut_glyphs(&sc))
+        .unwrap_or_default();
+    out_json(&glyphs)
+}
+
+/// A shortcut string from a recorded key: `mods` uses Gecko's bits
+/// (1 ctrl, 2 opt, 4 shift, 8 cmd). Null when it can't be a global hotkey.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_shortcut_make(key_code: u16, mods: u8) -> *mut c_char {
+    let sc = Shortcut::new(key_code, Modifiers::from_bits(mods & 15));
+    if sc.is_usable_as_hotkey() {
+        out(sc.to_string())
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// `[key_code, mods]` of a shortcut string, mods in Gecko's bits; `null` if invalid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_shortcut_parse(s: *const c_char) -> *mut c_char {
+    let s = unsafe { input(s) };
+    match s.parse::<Shortcut>() {
+        Ok(sc) => out_json(&json!([sc.key_code, sc.modifiers.bits()])),
+        Err(_) => out("null"),
+    }
+}
+
+// ------------------------------------------------------------------ keys daemon
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_set_hotkey_callback(cb: Option<extern "C" fn(u32)>) {
+    let p = cb.map(|f| f as *mut ()).unwrap_or(std::ptr::null_mut());
+    HOTKEY_CB.store(p, Ordering::SeqCst);
+}
+
+/// Re-check Gecko / Accessibility and start or stop the tap. Returns status JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_keys_refresh() -> *mut c_char {
+    let v = with_state(|s| {
+        s.sync_keys();
+        s.status()
+    })
+    .unwrap_or_default();
+    out_json(&v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_keys_status() -> *mut c_char {
+    let v = with_state(|s| s.status()).unwrap_or_default();
+    out_json(&v)
+}
+
+/// Whether the tap is running (then it also handles the launcher hotkeys).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_keys_running() -> bool {
+    with_state(|s| s.daemon.is_some()).unwrap_or(false)
+}
+
+/// Suspend bindings while a shortcut recorder is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_keys_set_recording(on: bool) {
+    with_state(|s| {
+        if let Some(d) = &s.daemon {
+            d.set_recording(on);
+        }
+    });
+}
+
+/// Show the Accessibility prompt; true if already trusted.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_request_accessibility() -> bool {
+    window::request_trust()
+}

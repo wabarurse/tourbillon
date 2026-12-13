@@ -4,6 +4,7 @@ pub mod config;
 pub(crate) mod discovery;
 pub mod engine;
 pub mod error;
+pub mod ffi;
 pub mod gecko;
 pub mod hotkeys;
 pub mod hyper;

@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use block2::RcBlock;
@@ -683,5 +683,48 @@ mod tests {
     fn mask_covers_key_events() {
         let m = event_mask(&[CGEventType::KeyDown, CGEventType::KeyUp]);
         assert_eq!(m, (1 << 10) | (1 << 11));
+    }
+
+    #[test]
+    fn external_bindings_fire_and_lose_to_config() {
+        let launcher: Shortcut = "opt+space".parse().unwrap();
+        let clash: Shortcut = "opt+a".parse().unwrap(); // = left_half
+        let mut p = KeyProcessor::new(&config()).with_external(&[(launcher, 1), (clash, 2)]);
+        assert_eq!(
+            p.process(ev(KeyDown, 49, CG_FLAG_OPTION), NONE),
+            Outcome::Run(HotkeyAction::External(1))
+        );
+        assert_eq!(
+            p.process(ev(KeyUp, 49, CG_FLAG_OPTION), NONE),
+            Outcome::Swallow
+        );
+        assert_eq!(
+            p.process(ev(KeyDown, 0, CG_FLAG_OPTION), NONE),
+            Outcome::Run(HotkeyAction::Snap(SnapAction::LeftHalf))
+        );
+    }
+
+    #[test]
+    fn recording_ignores_bindings_but_keeps_hyper() {
+        let mut p = KeyProcessor::new(&config());
+        p.recording = true;
+        assert_eq!(
+            p.process(ev(KeyDown, keycode::F18, 0), NONE),
+            Outcome::Swallow
+        );
+        // caps+g reaches the recorder as a hyper chord instead of opening ChatGPT.
+        assert_eq!(
+            p.process(ev(KeyDown, 5, 0), NONE),
+            Outcome::Rewrite {
+                key_code: 5,
+                flags: CG_FLAGS_HYPER
+            }
+        );
+        p.process(ev(KeyUp, keycode::F18, 0), NONE);
+        p.recording = false;
+        assert_eq!(
+            p.process(ev(KeyDown, 0, CG_FLAG_OPTION), NONE),
+            Outcome::Run(HotkeyAction::Snap(SnapAction::LeftHalf))
+        );
     }
 }
