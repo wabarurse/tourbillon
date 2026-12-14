@@ -11,6 +11,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let launcher = LauncherController()
     lazy var settings = SettingsWindowController()
+    var statusItem: StatusItemController?
     var timers: [Timer] = []
     var keysRunning = false
     static weak var shared: AppDelegate?
@@ -28,6 +29,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotkeys()
 
         launcher.openSettings = { [weak self] tab in self?.showSettings(tab) }
+
+        let si = StatusItemController()
+        // Defer so the menu has closed (and focus settled) before the panel opens.
+        si.onLauncher = { [weak self] in DispatchQueue.main.async { self?.launcher.show(.search) } }
+        si.onClipboard = { [weak self] in DispatchQueue.main.async { self?.launcher.show(.clip) } }
+        si.onSettings = { [weak self] in self?.showSettings(nil) }
+        statusItem = si
         settings.model.onApplied = { [weak self] _ in self?.registerHotkeys() }
 
         // Clipboard history: poll the pasteboard change count.

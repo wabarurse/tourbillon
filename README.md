@@ -168,7 +168,7 @@ displays without one). Esc clears the text, then closes. One ranked list:
 Snapping commands act on the window that was frontmost before the panel opened.
 
 **Settings** (⚙ in the notch band, ⌘, or `/settings`; double-clicking the app also opens it): General
-(browser, launcher/clipboard hotkeys, Caps Lock as ✦, tap Caps for Esc, launch at login), App Shortcuts,
+(browser, launcher/clipboard hotkeys, Caps Lock as ✦, launch at login), App Shortcuts,
 Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear). Everything is
 stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in two extra
 sections the daemon ignores:
@@ -193,7 +193,9 @@ in memory only).
 **Keyboard features.** The app starts the same event tap as `tourbillon-keys run`, and also handles the
 launcher hotkeys in it (so `hyper+space` works too). It stays paused while Gecko is running (and resumes
 when Gecko quits), and until Accessibility is granted to Tourbillon.app. Don't run `tourbillon-keys run`
-at the same time. Caps Lock's remap is undone when the app quits.
+at the same time. Caps Lock's remap is undone when the app quits. The app never sends Escape for a lone Caps tap
+(`hyper_tap_escape` only affects `tourbillon-keys`). A menu bar icon offers Open Launcher, Clipboard History,
+Settings… and Quit.
 
 Testing knobs: `--no-keys` (no tap, no caps remap), `--show[=query]`, `--settings[=tab]`,
 `TOURBILLON_CONFIG=/path/shortcuts.toml`, `TOURBILLON_DATA_DIR=…`, `TOURBILLON_SLOW=8` (slow-motion

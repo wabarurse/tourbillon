@@ -132,6 +132,14 @@ fn extra_bindings(cfg: &KeysConfig) -> Vec<(Shortcut, u32)> {
     ]
 }
 
+/// The app doesn't offer "tap Caps Lock for Escape": it is always off here,
+/// whatever `hyper_tap_escape` says (that field is only for `tourbillon-keys`).
+fn app_keys_config(cfg: &KeysConfig) -> KeysConfig {
+    let mut c = cfg.clone();
+    c.hyper_tap_escape = false;
+    c
+}
+
 fn fire_hotkey(id: u32) {
     let p = HOTKEY_CB.load(Ordering::SeqCst);
     if !p.is_null() {
@@ -179,13 +187,14 @@ impl State {
             }
         }
         let extra = extra_bindings(&self.config);
+        let keys_config = app_keys_config(&self.config);
         if let Some(d) = self.daemon.as_mut() {
-            d.update(self.config.clone(), Some(extra));
+            d.update(keys_config, Some(extra));
             self.keys_note = None;
             return;
         }
         match Daemon::start(
-            self.config.clone(),
+            keys_config,
             extra,
             Some(Box::new(fire_hotkey)),
             false,

@@ -113,6 +113,13 @@ final class SettingsModel: ObservableObject {
 
 // MARK: - small views
 
+/// Every trailing control (pickers, shortcut boxes) shares this size, so
+/// their right edges and heights line up in every tab.
+enum Trailing {
+    static let width: CGFloat = 160
+    static let height: CGFloat = 24
+}
+
 struct Keycaps: View {
     var keys: [String]
     var body: some View {
@@ -125,6 +132,37 @@ struct Keycaps: View {
                     .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.09)))
             }
         }
+    }
+}
+
+/// A picker drawn in the same box as [`Recorder`], so both share one right edge.
+struct TrailingPicker<T: Hashable>: View {
+    var options: [(T, String)]
+    @Binding var selection: T
+    var body: some View {
+        let current = options.first { $0.0 == selection }?.1 ?? "\(selection)"
+        Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, o in
+                Button { selection = o.0 } label: {
+                    if o.0 == selection { Label(o.1, systemImage: "checkmark") } else { Text(o.1) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(current).font(.system(size: 12)).lineLimit(1)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(width: Trailing.width, height: Trailing.height)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
     }
 }
 
@@ -146,17 +184,22 @@ struct Recorder: View {
                     Text("Record").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .frame(minWidth: 70)
-            .background(RoundedRectangle(cornerRadius: 6).stroke(rec ? Color.primary.opacity(0.6) : Color.primary.opacity(0.12)))
+            .frame(width: Trailing.width, height: Trailing.height)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(rec ? Color.primary.opacity(0.6) : Color.primary.opacity(0.12)))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(rec ? "Press a shortcut · Esc cancels · ⌫ clears" : "Click to record a shortcut")
-        if let v = value, !rec {
-            let c = model.conflicts(v, except: target)
-            if !c.isEmpty {
-                Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
-                    .help("Also used by: " + c.joined(separator: ", "))
+        // The conflict marker sits outside the box so it never shifts the right edge.
+        .overlay(alignment: .leading) {
+            if let v = value, !rec {
+                let c = model.conflicts(v, except: target)
+                if !c.isEmpty {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                        .help("Also used by: " + c.joined(separator: ", "))
+                        .offset(x: -22)
+                }
             }
         }
     }
@@ -245,17 +288,15 @@ struct GeneralTab: View {
         Form {
             Section {
                 LabeledContent {
-                    Picker("", selection: Binding(get: { model.config.launcher.browser }, set: { v in model.update { $0.launcher.browser = v } })) {
-                        Text("System default").tag("")
-                        ForEach(browsers, id: \.0) { b in Text(b.1).tag(b.0) }
-                    }.labelsHidden().frame(maxWidth: 180)
+                    TrailingPicker(options: [("", "System default")] + browsers.map { ($0.0, $0.1) },
+                                   selection: Binding(get: { model.config.launcher.browser }, set: { v in model.update { $0.launcher.browser = v } }))
                 } label: {
                     HStack { browserIcon; Text("Default browser") }
                 }
-                LabeledContent { HStack { Recorder(model: model, target: "launcher") } } label: {
+                LabeledContent { Recorder(model: model, target: "launcher") } label: {
                     HStack { MonoIcon(symbol: "magnifyingglass"); Text("Open launcher") }
                 }
-                LabeledContent { HStack { Recorder(model: model, target: "clipboard") } } label: {
+                LabeledContent { Recorder(model: model, target: "clipboard") } label: {
                     HStack { MonoIcon(symbol: "doc.on.clipboard"); Text("Clipboard history") }
                 }
             }
@@ -263,16 +304,13 @@ struct GeneralTab: View {
                 Toggle(isOn: Binding(get: { model.config.hyper_key }, set: { v in model.update { $0.hyper_key = v } })) {
                     HStack { MonoIcon(text: "✦"); Text("Caps Lock acts as Hyper (⌃⌥⇧⌘)") }
                 }
-                Toggle(isOn: Binding(get: { model.config.hyper_tap_escape }, set: { v in model.update { $0.hyper_tap_escape = v } })) {
-                    HStack { MonoIcon(text: "⇪"); Text("Tap Caps Lock alone for Escape") }
-                }.disabled(!model.config.hyper_key)
                 Toggle(isOn: Binding(get: { model.config.launcher.launch_at_login }, set: { v in setLogin(v) })) {
                     HStack { MonoIcon(symbol: "power"); Text("Launch at login") }
                 }
             }
-            Section {
-                keyboardStatus
-            } header: { Text("Keyboard") }
+            if model.status?.note != nil || model.status?.config_error != nil {
+                Section { keyboardStatus } header: { Text("Keyboard") }
+            }
             if let e = model.error { Text(e).foregroundStyle(.red).font(.callout) }
             HStack {
                 Text(model.status?.config_path ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -292,10 +330,9 @@ struct GeneralTab: View {
     @ViewBuilder var keyboardStatus: some View {
         let s = model.status
         HStack(alignment: .top) {
-            MonoIcon(symbol: s?.running == true ? "checkmark" : "pause")
+            MonoIcon(symbol: "exclamationmark")
             VStack(alignment: .leading, spacing: 4) {
-                Text(s?.running == true ? "Hyper key, app shortcuts and snapping are active" : "Hyper key, app shortcuts and snapping are paused")
-                if let n = s?.note { Text(n).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let n = s?.note { Text(n).font(.callout).fixedSize(horizontal: false, vertical: true) }
                 if let e = s?.config_error { Text(e).font(.callout).foregroundStyle(.red) }
             }
             Spacer()
@@ -327,11 +364,12 @@ struct AppsTab: View {
             Section {
                 ForEach(model.config.apps) { a in
                     LabeledContent {
-                        HStack(spacing: 8) {
-                            Recorder(model: model, target: "app:" + a.bundle_id)
+                        HStack(spacing: 30) {
+                            // Remove sits left of the box so shortcut boxes keep the shared right edge.
                             Button { model.update { c in c.apps.removeAll { $0.bundle_id == a.bundle_id } } } label: {
                                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                             }.buttonStyle(.borderless).help("Remove")
+                            Recorder(model: model, target: "app:" + a.bundle_id)
                         }
                     } label: {
                         HStack { AppIcon(path: appPath(bundleID: a.bundle_id) ?? a.path); Text(a.name) }
@@ -385,17 +423,19 @@ struct SnapTab: View {
 
 struct ClipboardTab: View {
     @ObservedObject var model: SettingsModel
+    var historyOptions: [(Int, String)] {
+        var o: [(Int, String)] = [(100, "100"), (500, "500"), (1000, "1000"), (0, "Unlimited")]
+        let h = model.config.clipboard.history
+        if !o.contains(where: { $0.0 == h }) { o.append((h, "\(h)")) }
+        return o
+    }
     @State private var confirmClear = false
     var body: some View {
         Form {
             Section {
                 LabeledContent {
-                    Picker("", selection: Binding(get: { model.config.clipboard.history }, set: { v in model.update { $0.clipboard.history = v } })) {
-                        Text("100").tag(100); Text("500").tag(500); Text("1000").tag(1000); Text("Unlimited").tag(0)
-                        if ![100, 500, 1000, 0].contains(model.config.clipboard.history) {
-                            Text("\(model.config.clipboard.history)").tag(model.config.clipboard.history)
-                        }
-                    }.labelsHidden().frame(maxWidth: 140)
+                    TrailingPicker(options: historyOptions,
+                                   selection: Binding(get: { model.config.clipboard.history }, set: { v in model.update { $0.clipboard.history = v } }))
                 } label: { HStack { MonoIcon(symbol: "doc.on.clipboard"); Text("Keep history") } }
                 Toggle(isOn: Binding(get: { model.config.clipboard.skip_concealed }, set: { v in model.update { $0.clipboard.skip_concealed = v } })) {
                     HStack { MonoIcon(text: "•"); Text("Skip concealed items (passwords)") }
