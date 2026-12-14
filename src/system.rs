@@ -59,6 +59,31 @@ impl SystemAction {
             SystemAction::SleepAllDisplays => "sleepalldisplays",
         }
     }
+    /// A human readable title, e.g. "Empty Trash".
+    pub fn title(&self) -> &str {
+        match self {
+            SystemAction::QuitSelf => "Quit Tourbillon",
+            SystemAction::Sleep => "Sleep",
+            SystemAction::Shutdown => "Shut Down",
+            SystemAction::Restart => "Restart",
+            SystemAction::Logout => "Log Out",
+            SystemAction::EmptyTrash => "Empty Trash",
+            SystemAction::EjectAllDisks => "Eject All Disks",
+            SystemAction::SleepAllDisplays => "Sleep Displays",
+        }
+    }
+
+    /// Whether the action is disruptive enough to ask for confirmation.
+    pub fn needs_confirmation(&self) -> bool {
+        matches!(
+            self,
+            SystemAction::Shutdown
+                | SystemAction::Restart
+                | SystemAction::Logout
+                | SystemAction::EmptyTrash
+        )
+    }
+
     pub fn index() -> Vec<SystemAction> {
         vec![
             SystemAction::Sleep,
@@ -74,7 +99,9 @@ impl SystemAction {
 }
 
 fn sleep_all_displays() {
-    std::process::Command::new("pmset").arg("displaysleepnow");
+    let _ = std::process::Command::new("pmset")
+        .arg("displaysleepnow")
+        .spawn();
 }
 
 fn quit_self() {

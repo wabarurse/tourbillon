@@ -1,0 +1,556 @@
+// The Settings window: General, App Shortcuts, Snapping, Clipboard.
+// Edits ~/.config/tourbillon/shortcuts.toml through the Rust core.
+import AppKit
+import ServiceManagement
+import SwiftUI
+import UniformTypeIdentifiers
+
+final class SettingsModel: ObservableObject {
+    @Published var config: KeysConfig
+    @Published var status: KeysStatus?
+    @Published var recording: String?
+    @Published var error: String?
+    @Published var historyCount = 0
+    var onApplied: ((KeysConfig) -> Void)?
+    private var monitor: Any?
+
+    init() {
+        config = Core.config() ?? KeysConfig(enabled: true, hyper_key: true, hyper_tap_escape: false, hide_if_frontmost: false,
+                                             snap: [:], apps: [], aliases: [],
+                                             launcher: LauncherConfig(hotkey: "opt+space", clipboard_hotkey: "shift+cmd+v", browser: "", search_url: "https://www.google.com/search?q=%s", launch_at_login: false),
+                                             clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []))
+        refreshStatus()
+    }
+
+    func reload() {
+        if let c = Core.config() { config = c }
+        refreshStatus()
+    }
+
+    func refreshStatus() {
+        status = Core.keysStatus()
+        historyCount = status?.history_count ?? 0
+    }
+
+    func update(_ f: (inout KeysConfig) -> Void) {
+        var c = config
+        f(&c)
+        guard c != config else { return }
+        let r = Core.setConfig(c)
+        if r.ok {
+            config = c
+            error = nil
+            onApplied?(c)
+        } else {
+            error = r.message
+        }
+        refreshStatus()
+    }
+
+    // MARK: shortcut recording
+
+    func binding(_ target: String) -> String? {
+        if target == "launcher" { return config.launcher.hotkey }
+        if target == "clipboard" { return config.launcher.clipboard_hotkey }
+        if target.hasPrefix("app:") { return config.apps.first { $0.bundle_id == String(target.dropFirst(4)) }?.shortcut }
+        if target.hasPrefix("snap:") { return config.snap[String(target.dropFirst(5))] }
+        return nil
+    }
+
+    func setBinding(_ target: String, _ s: String?) {
+        update { c in
+            if target == "launcher", let s { c.launcher.hotkey = s }
+            else if target == "clipboard", let s { c.launcher.clipboard_hotkey = s }
+            else if target.hasPrefix("app:") {
+                let id = String(target.dropFirst(4))
+                if let i = c.apps.firstIndex(where: { $0.bundle_id == id }) { c.apps[i].shortcut = s }
+            } else if target.hasPrefix("snap:") {
+                c.snap[String(target.dropFirst(5))] = s
+            }
+        }
+    }
+
+    /// Other bindings already using `s`.
+    func conflicts(_ s: String, except target: String) -> [String] {
+        var out: [String] = []
+        if target != "launcher" && config.launcher.hotkey == s { out.append("Open launcher") }
+        if target != "clipboard" && config.launcher.clipboard_hotkey == s { out.append("Clipboard history") }
+        for a in config.apps where "app:" + a.bundle_id != target && a.shortcut == s { out.append(a.name) }
+        for (k, v) in config.snap where "snap:" + k != target && v == s { out.append(k.replacingOccurrences(of: "_", with: " ")) }
+        return out
+    }
+
+    func startRecording(_ target: String) {
+        stopRecording()
+        recording = target
+        Core.setRecording(true)
+        HotKeys.shared.unregisterAll()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] e in
+            guard let self, let t = self.recording else { return e }
+            if e.keyCode == 53 { self.stopRecording(); return nil }                // Esc: cancel
+            if e.keyCode == 51 || e.keyCode == 117 {                             // ⌫: clear
+                if t.hasPrefix("app:") || t.hasPrefix("snap:") { self.setBinding(t, nil) }
+                self.stopRecording(); return nil
+            }
+            let mods = geckoMods(e.modifierFlags)
+            guard let s = Core.makeShortcut(keyCode: e.keyCode, mods: mods) else { NSSound.beep(); return nil }
+            self.setBinding(t, s)
+            self.stopRecording()
+            return nil
+        }
+    }
+
+    func stopRecording() {
+        if let m = monitor { NSEvent.removeMonitor(m) }
+        monitor = nil
+        if recording != nil {
+            recording = nil
+            Core.setRecording(false)
+            onApplied?(config)
+        }
+    }
+}
+
+// MARK: - small views
+
+/// Every trailing control (pickers, shortcut boxes) shares this size, so
+/// their right edges and heights line up in every tab.
+enum Trailing {
+    static let width: CGFloat = 160
+    static let height: CGFloat = 24
+}
+
+struct Keycaps: View {
+    var keys: [String]
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(keys.enumerated()), id: \.offset) { _, k in
+                Text(k)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .padding(.horizontal, k.count > 1 ? 4 : 0)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.09)))
+            }
+        }
+    }
+}
+
+/// A picker drawn in the same box as [`Recorder`], so both share one right edge.
+struct TrailingPicker<T: Hashable>: View {
+    var options: [(T, String)]
+    @Binding var selection: T
+    var body: some View {
+        let current = options.first { $0.0 == selection }?.1 ?? "\(selection)"
+        Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, o in
+                Button { selection = o.0 } label: {
+                    if o.0 == selection { Label(o.1, systemImage: "checkmark") } else { Text(o.1) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(current).font(.system(size: 12)).lineLimit(1)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(width: Trailing.width, height: Trailing.height)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+}
+
+struct Recorder: View {
+    @ObservedObject var model: SettingsModel
+    var target: String
+    var body: some View {
+        let rec = model.recording == target
+        let value = model.binding(target)
+        Button {
+            if rec { model.stopRecording() } else { model.startRecording(target) }
+        } label: {
+            HStack(spacing: 6) {
+                if rec {
+                    Text("Type shortcut…").font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if let v = value, !v.isEmpty {
+                    Keycaps(keys: Core.glyphs(v))
+                } else {
+                    Text("Record").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: Trailing.width, height: Trailing.height)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(rec ? Color.primary.opacity(0.6) : Color.primary.opacity(0.12)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(rec ? "Press a shortcut · Esc cancels · ⌫ clears" : "Click to record a shortcut")
+        // The conflict marker sits outside the box so it never shifts the right edge.
+        .overlay(alignment: .leading) {
+            if let v = value, !rec {
+                let c = model.conflicts(v, except: target)
+                if !c.isEmpty {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                        .help("Also used by: " + c.joined(separator: ", "))
+                        .offset(x: -22)
+                }
+            }
+        }
+    }
+}
+
+struct MonoIcon: View {
+    var symbol: String? = nil
+    var text: String? = nil
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08))
+            if let symbol { Image(systemName: symbol).font(.system(size: 9.5, weight: .medium)) }
+            if let text { Text(text).font(.system(size: 10, weight: .semibold)) }
+        }
+        .frame(width: 18, height: 18)
+        .foregroundStyle(.primary)
+    }
+}
+
+struct AppIcon: View {
+    var path: String?
+    var body: some View {
+        if let p = path {
+            Image(nsImage: IconCache.shared.app(p)).resizable().frame(width: 18, height: 18)
+        } else {
+            MonoIcon(symbol: "app")
+        }
+    }
+}
+
+final class SnapGlyphNSView: NSView {
+    var id = ""
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        Draw.snapGlyph(id, in: bounds.insetBy(dx: 0.5, dy: 0.5), color: .labelColor)
+    }
+}
+
+struct SnapGlyph: NSViewRepresentable {
+    var id: String
+    func makeNSView(context: Context) -> SnapGlyphNSView { let v = SnapGlyphNSView(); v.id = id; return v }
+    func updateNSView(_ v: SnapGlyphNSView, context: Context) { v.id = id; v.needsDisplay = true }
+}
+
+func appPath(bundleID: String) -> String? {
+    NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+}
+
+let knownApps = ["com.agilebits.onepassword7": "1Password 7", "com.1password.1password": "1Password",
+                 "com.bitwarden.desktop": "Bitwarden", "com.apple.keychainaccess": "Keychain Access"]
+
+func appName(bundleID: String) -> String {
+    if let p = appPath(bundleID: bundleID) { return FileManager.default.displayName(atPath: p).replacingOccurrences(of: ".app", with: "") }
+    return knownApps[bundleID] ?? bundleID
+}
+
+func chooseApp(_ done: @escaping (_ name: String, _ bundleID: String, _ path: String) -> Void) {
+    let p = NSOpenPanel()
+    p.directoryURL = URL(fileURLWithPath: "/Applications")
+    p.allowedContentTypes = [.application]
+    p.canChooseDirectories = false
+    p.allowsMultipleSelection = false
+    p.prompt = "Add"
+    p.begin { r in
+        guard r == .OK, let url = p.url, let b = Bundle(url: url), let id = b.bundleIdentifier else { return }
+        let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        done(name, id, url.path)
+    }
+}
+
+// MARK: - tabs
+
+struct GeneralTab: View {
+    @ObservedObject var model: SettingsModel
+    var browsers: [(String, String, String)] {   // (bundle id, name, path)
+        guard let probe = URL(string: "https://example.com") else { return [] }
+        var seen = Set<String>()
+        return NSWorkspace.shared.urlsForApplications(toOpen: probe).compactMap { url in
+            guard let id = Bundle(url: url)?.bundleIdentifier, !seen.contains(id) else { return nil }
+            seen.insert(id)
+            return (id, FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""), url.path)
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent {
+                    TrailingPicker(options: [("", "System default")] + browsers.map { ($0.0, $0.1) },
+                                   selection: Binding(get: { model.config.launcher.browser }, set: { v in model.update { $0.launcher.browser = v } }))
+                } label: {
+                    HStack { browserIcon; Text("Default browser") }
+                }
+                LabeledContent { Recorder(model: model, target: "launcher") } label: {
+                    HStack { MonoIcon(symbol: "magnifyingglass"); Text("Open launcher") }
+                }
+                LabeledContent { Recorder(model: model, target: "clipboard") } label: {
+                    HStack { MonoIcon(symbol: "doc.on.clipboard"); Text("Clipboard history") }
+                }
+            }
+            Section {
+                Toggle(isOn: Binding(get: { model.config.hyper_key }, set: { v in model.update { $0.hyper_key = v } })) {
+                    HStack { MonoIcon(text: "✦"); Text("Caps Lock acts as Hyper (⌃⌥⇧⌘)") }
+                }
+                Toggle(isOn: Binding(get: { model.config.launcher.launch_at_login }, set: { v in setLogin(v) })) {
+                    HStack { MonoIcon(symbol: "power"); Text("Launch at login") }
+                }
+            }
+            if model.status?.note != nil || model.status?.config_error != nil {
+                Section { keyboardStatus } header: { Text("Keyboard") }
+            }
+            if let e = model.error { Text(e).foregroundStyle(.red).font(.callout) }
+            HStack {
+                Text(model.status?.config_path ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Spacer()
+                Button("Quit Tourbillon") { NSApp.terminate(nil) }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder var browserIcon: some View {
+        if let i = IconCache.shared.browser(bundleID: model.config.launcher.browser) {
+            Image(nsImage: i).resizable().frame(width: 18, height: 18)
+        } else { MonoIcon(symbol: "globe") }
+    }
+
+    @ViewBuilder var keyboardStatus: some View {
+        let s = model.status
+        HStack(alignment: .top) {
+            MonoIcon(symbol: "exclamationmark")
+            VStack(alignment: .leading, spacing: 4) {
+                if let n = s?.note { Text(n).font(.callout).fixedSize(horizontal: false, vertical: true) }
+                if let e = s?.config_error { Text(e).font(.callout).foregroundStyle(.red) }
+            }
+            Spacer()
+            if s?.trusted == false {
+                Button("Open Accessibility…") {
+                    Core.requestAccessibility()
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
+                }
+            } else {
+                Button("Retry") { Core.keysRefresh(); model.refreshStatus(); model.onApplied?(model.config) }
+            }
+        }
+    }
+
+    func setLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            model.update { $0.launcher.launch_at_login = on }
+        } catch {
+            model.error = "Launch at login: \(error.localizedDescription)"
+        }
+    }
+}
+
+struct AppsTab: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
+        Form {
+            Section {
+                ForEach(model.config.apps) { a in
+                    LabeledContent {
+                        HStack(spacing: 30) {
+                            // Remove sits left of the box so shortcut boxes keep the shared right edge.
+                            Button { model.update { c in c.apps.removeAll { $0.bundle_id == a.bundle_id } } } label: {
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                            }.buttonStyle(.borderless).help("Remove")
+                            Recorder(model: model, target: "app:" + a.bundle_id)
+                        }
+                    } label: {
+                        HStack { AppIcon(path: appPath(bundleID: a.bundle_id) ?? a.path); Text(a.name) }
+                    }
+                }
+                if model.config.apps.isEmpty { Text("No app shortcuts yet").foregroundStyle(.secondary) }
+            } header: {
+                Text("✦ Hyper + key opens or focuses the app")
+            }
+            HStack {
+                Button("＋ Add app") {
+                    chooseApp { name, id, path in
+                        if !model.config.apps.contains(where: { $0.bundle_id == id }) {
+                            model.update { $0.apps.append(AppHotkey(name: name, bundle_id: id, path: path, shortcut: nil)) }
+                        }
+                        model.startRecording("app:" + id)
+                    }
+                }
+                Spacer()
+                Toggle("Hide app if it's already in front", isOn: Binding(get: { model.config.hide_if_frontmost }, set: { v in model.update { $0.hide_if_frontmost = v } }))
+                    .toggleStyle(.checkbox).font(.callout)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct SnapTab: View {
+    @ObservedObject var model: SettingsModel
+    let rows = Core.snaps()
+    var groups: [String] { var seen: [String] = []; for r in rows where !seen.contains(r.group) { seen.append(r.group) }; return seen }
+    var body: some View {
+        Form {
+            ForEach(groups, id: \.self) { g in
+                Section(g) {
+                    ForEach(rows.filter { $0.group == g }, id: \.id) { r in
+                        LabeledContent {
+                            Recorder(model: model, target: r.id)
+                        } label: {
+                            HStack { SnapGlyph(id: r.id).frame(width: 20, height: 14); Text(r.title) }
+                        }
+                    }
+                }
+            }
+            Text("Window commands act on the focused window. Switching Spaces uses the “Move left/right a space” system shortcuts.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct ClipboardTab: View {
+    @ObservedObject var model: SettingsModel
+    var historyOptions: [(Int, String)] {
+        var o: [(Int, String)] = [(100, "100"), (500, "500"), (1000, "1000"), (0, "Unlimited")]
+        let h = model.config.clipboard.history
+        if !o.contains(where: { $0.0 == h }) { o.append((h, "\(h)")) }
+        return o
+    }
+    @State private var confirmClear = false
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent {
+                    TrailingPicker(options: historyOptions,
+                                   selection: Binding(get: { model.config.clipboard.history }, set: { v in model.update { $0.clipboard.history = v } }))
+                } label: { HStack { MonoIcon(symbol: "doc.on.clipboard"); Text("Keep history") } }
+                Toggle(isOn: Binding(get: { model.config.clipboard.skip_concealed }, set: { v in model.update { $0.clipboard.skip_concealed = v } })) {
+                    HStack { MonoIcon(text: "•"); Text("Skip concealed items (passwords)") }
+                }
+            }
+            Section("Ignore copies from") {
+                ForEach(model.config.clipboard.ignore, id: \.self) { id in
+                    LabeledContent {
+                        Button { model.update { $0.clipboard.ignore.removeAll { $0 == id } } } label: {
+                            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                        }.buttonStyle(.borderless)
+                    } label: {
+                        HStack {
+                            if let p = appPath(bundleID: id) { AppIcon(path: p) } else { MonoIcon(text: String(appName(bundleID: id).prefix(1)).uppercased()) }
+                            Text(appName(bundleID: id))
+                        }
+                    }
+                }
+                if model.config.clipboard.ignore.isEmpty { Text("None").foregroundStyle(.secondary) }
+            }
+            HStack {
+                Button("＋ Add app") {
+                    chooseApp { _, id, _ in
+                        if !model.config.clipboard.ignore.contains(id) { model.update { $0.clipboard.ignore.append(id) } }
+                    }
+                }
+                Button("Clear history…") { confirmClear = true }
+                Spacer()
+                Text("\(model.historyCount) items").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .alert("Clear clipboard history?", isPresented: $confirmClear) {
+            Button("Clear", role: .destructive) { Core.clipClear(); model.refreshStatus() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This removes every item from Tourbillon's clipboard history.") }
+    }
+}
+
+/// Monochrome tab switcher (the selected tab is an inverted pill).
+struct TabBar: View {
+    @Binding var tab: String
+    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard")]
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(tabs, id: \.0) { t in
+                let on = tab == t.0
+                Button { tab = t.0 } label: {
+                    Text(t.1)
+                        .font(.system(size: 12, weight: on ? .medium : .regular))
+                        .foregroundStyle(on ? Color(nsColor: .windowBackgroundColor) : Color.secondary)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.primary : Color.clear))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+    @Binding var tab: String
+    var body: some View {
+        VStack(spacing: 0) {
+            TabBar(tab: $tab)
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+            Group {
+                switch tab {
+                case "apps": AppsTab(model: model)
+                case "snap": SnapTab(model: model)
+                case "clip": ClipboardTab(model: model)
+                default: GeneralTab(model: model)
+                }
+            }
+        }
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 440, idealHeight: 540)
+        .tint(Color(white: 0.55))
+        .onChange(of: tab) { model.stopRecording() }
+    }
+}
+
+final class TabState: ObservableObject { @Published var tab = "general" }
+
+struct SettingsRoot: View {
+    @ObservedObject var model: SettingsModel
+    @ObservedObject var state: TabState
+    var body: some View { SettingsView(model: model, tab: $state.tab) }
+}
+
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    let model = SettingsModel()
+    let tabs = TabState()
+    lazy var window: NSWindow = {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 540),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        w.title = "Tourbillon Settings"
+        w.isReleasedWhenClosed = false
+        w.contentViewController = NSHostingController(rootView: SettingsRoot(model: model, state: tabs))
+        w.setContentSize(NSSize(width: 560, height: 540))
+        w.center()
+        w.delegate = self
+        w.setFrameAutosaveName("TourbillonSettings")
+        return w
+    }()
+
+    func show(tab: String?) {
+        model.reload()
+        if let tab { tabs.tab = tab }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) { model.stopRecording() }
+}

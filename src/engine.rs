@@ -117,6 +117,22 @@ impl<'a> Engine<'a> {
         self.queried_results.clone()
     }
 
+    /// How often the action with this index name was opened.
+    pub fn uses(&self, name: &str) -> i32 {
+        self.ranking.get(&name.to_lowercase()).copied().unwrap_or(0)
+    }
+
+    /// Count one use of the action with this index name (what
+    /// [`Engine::open_action`] does), for callers that run actions themselves.
+    pub fn record_use(&mut self, name: &str) {
+        *self.ranking.entry(name.to_lowercase()).or_insert(0) += 1;
+    }
+
+    /// The usage counts, e.g. to persist them.
+    pub fn ranking(&self) -> &HashMap<String, i32> {
+        &self.ranking
+    }
+
     /// Open the action at a specific index
     pub fn open_action(&mut self, index: usize) -> Result<(), ActionError> {
         let action = self

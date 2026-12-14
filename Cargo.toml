@@ -3,6 +3,9 @@ name = "tourbillon"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 block2 = "0.6.2"
 dotenvy = "0.15.7"
@@ -12,8 +15,12 @@ libc = "0.2.190"
 log = "0.4.34"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSImage"] }
-objc2-core-foundation = "0.3.2"
-objc2-core-graphics = { version = "0.3.2", features = ["CGColor"] }
+objc2-application-services = { version = "0.3.2", features = ["HIServices", "AXUIElement", "AXValue", "AXError", "AXConstants", "AXActionConstants", "AXAttributeConstants", "AXRoleConstants"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFRunLoop", "CFMachPort", "CFString", "CFArray", "CFDictionary", "CFNumber", "CFBase", "CFCGTypes", "block2"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGColor", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow"] }
 objc2-foundation = "0.3.2"
 objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "objc2-core-graphics"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
+toml = "1.2.3"
