@@ -180,6 +180,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         let s = seq
         let wasAnimatingClose = animWindow.isVisible
         isOpen = true
+        openedAt = Date()
         ready = false
         place(on: screen)
         mode = m
@@ -293,8 +294,17 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if isOpen { hide() }
+        // Ignore the brief focus blip right after opening (e.g. from the menu bar menu).
+        guard isOpen, Date().timeIntervalSince(openedAt) > 0.3 else {
+            if isOpen { DispatchQueue.main.async { [weak self] in
+                guard let self, self.isOpen else { return }
+                self.panel.makeKey(); self.panel.makeFirstResponder(self.field)
+            } }
+            return
+        }
+        hide()
     }
+    private var openedAt = Date.distantPast
 
     // MARK: - state
 

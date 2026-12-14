@@ -32,8 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let si = StatusItemController()
         // Defer so the menu has closed (and focus settled) before the panel opens.
-        si.onLauncher = { [weak self] in DispatchQueue.main.async { self?.launcher.show(.search) } }
-        si.onClipboard = { [weak self] in DispatchQueue.main.async { self?.launcher.show(.clip) } }
+        // Wait until menu tracking has fully ended, otherwise the panel loses key
+        // status as the menu closes and hides itself again.
+        si.onLauncher = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.search) } }
+        si.onClipboard = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.clip) } }
         si.onSettings = { [weak self] in self?.showSettings(nil) }
         statusItem = si
         settings.model.onApplied = { [weak self] _ in self?.registerHotkeys() }
