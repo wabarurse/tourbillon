@@ -17,27 +17,18 @@ pub mod hid;
 pub mod ioreg;
 pub mod ioreport;
 pub mod mach;
+pub mod monitor;
 pub mod probe;
 pub mod procs;
+pub mod sampler;
 pub mod smc;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub use monitor::Monitor;
+pub use sampler::{IOREPORT_GROUPS, Needs, Sampler};
+
+use std::collections::VecDeque;
 
 use serde::Serialize;
-
-use ioreport::{Channel, Value};
-
-/// IOReport groups the sampler subscribes to.
-pub const IOREPORT_GROUPS: &[(&str, Option<&str>)] = &[
-    ("Energy Model", None),
-    ("CPU Stats", Some("CPU Core Performance States")),
-    ("CPU Stats", Some("CPU Complex Performance States")),
-    ("GPU Stats", Some("GPU Performance States")),
-    ("PMP0", Some("DCS BW")),
-    ("PMP", Some("DCS BW")),
-];
 
 /// Seconds of history kept for the app (one sample per second).
 pub const HISTORY: usize = 60;
@@ -153,24 +144,99 @@ pub struct Sample {
     pub extra: Extra,
 }
 
+fn fin(v: &mut f64) {
+    if !v.is_finite() {
+        *v = 0.0;
+    }
+}
+
+fn fin_opt(v: &mut Option<f64>) {
+    if v.is_some_and(|x| !x.is_finite()) {
+        *v = None;
+    }
+}
+
+impl Sample {
+    /// Replace NaN / ±∞ (JSON can't carry them; serde writes `null`, which
+    /// would break the Swift decoder for plain numbers) by 0 or `None`.
+    pub fn sanitize(&mut self) {
+        fin(&mut self.dt);
+        fin(&mut self.cpu);
+        for v in [&mut self.temp_max, &mut self.temp_avg] {
+            fin_opt(v);
+        }
+        for c in &mut self.cores {
+            fin(&mut c.usage);
+            for v in [&mut c.ghz, &mut c.temp, &mut c.watts] {
+                fin_opt(v);
+            }
+        }
+        for c in &mut self.clusters {
+            fin(&mut c.usage);
+            for v in [
+                &mut c.ghz,
+                &mut c.ghz_min,
+                &mut c.ghz_max,
+                &mut c.temp,
+                &mut c.watts,
+            ] {
+                fin_opt(v);
+            }
+        }
+        let g = &mut self.gpu;
+        for v in [
+            &mut g.usage,
+            &mut g.ghz,
+            &mut g.ghz_max,
+            &mut g.watts,
+            &mut g.temp,
+        ] {
+            fin_opt(v);
+        }
+        fin_opt(&mut self.mem.bandwidth);
+        let p = &mut self.power;
+        for v in [
+            &mut p.cpu,
+            &mut p.gpu,
+            &mut p.ane,
+            &mut p.dram,
+            &mut p.package,
+            &mut p.system,
+        ] {
+            fin_opt(v);
+        }
+        self.extra.fans.retain(|f| f.is_finite());
+        if self
+            .extra
+            .load
+            .is_some_and(|l| l.iter().any(|x| !x.is_finite()))
+        {
+            self.extra.load = None;
+        }
+        for p in &mut self.extra.procs {
+            fin(&mut p.cpu);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- topology
 
 #[derive(Debug, Clone)]
-struct ClusterDef {
-    id: String,
-    name: String,
-    label: String,
+pub(crate) struct ClusterDef {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) label: String,
     /// Cluster-type letter from the device tree: 'P', 'M', 'E'.
-    kind: char,
+    pub(crate) kind: char,
     /// Index among clusters of the same kind.
-    kind_index: usize,
+    pub(crate) kind_index: usize,
     /// Logical CPU ids, ascending.
-    cpus: Vec<usize>,
+    pub(crate) cpus: Vec<usize>,
 }
 
 /// Cluster layout from the IOPlatformDevice cpu nodes (or a single cluster
 /// fallback), fastest kind first.
-fn topology(ncpu: usize) -> Vec<ClusterDef> {
+pub(crate) fn topology(ncpu: usize) -> Vec<ClusterDef> {
     let mut nodes: Vec<(usize, usize, char)> = Vec::new(); // (logical cpu, logical cluster, kind)
     let svcs = cf::services("IOPlatformDevice");
     for &s in &svcs {
@@ -286,431 +352,6 @@ fn build_topology(
     out
 }
 
-// ---------------------------------------------------------------- sampler
-
-/// IOReport names resolved for one cluster on the first sample.
-#[derive(Debug, Clone, Default)]
-struct ClusterChans {
-    complex: Option<String>,
-    /// Per core (cluster order): IOReport core channel name.
-    cores: Vec<Option<String>>,
-    table: Vec<u32>,
-}
-
-type StateList = Vec<(String, i64)>;
-
-fn states_of(c: &Channel) -> Option<&StateList> {
-    match &c.value {
-        Value::States(s) => Some(s),
-        _ => None,
-    }
-}
-
-pub struct Sampler {
-    defs: Vec<ClusterDef>,
-    core_ids: Vec<String>,
-    ticks: Vec<(u64, u64)>,
-    sub: Option<ioreport::Subscription>,
-    tables: Vec<(String, Vec<u32>)>,
-    chans: Option<Vec<ClusterChans>>,
-    gpu_table: Vec<u32>,
-    smc: Option<smc::Smc>,
-    smc_temps: Option<HashMap<char, Vec<String>>>,
-    fan_count: usize,
-    hid: Option<hid::Hid>,
-    gpu_cores: Option<u32>,
-    procs: procs::Procs,
-    pub want_procs: bool,
-    seq: u64,
-    last: Instant,
-}
-
-impl Default for Sampler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sampler {
-    pub fn new() -> Sampler {
-        let ticks = mach::cpu_ticks();
-        let defs = topology(ticks.len());
-        let mut core_ids = Vec::new();
-        let mut per_letter: HashMap<String, usize> = HashMap::new();
-        for d in &defs {
-            let letter: String = d.id.chars().take(1).collect();
-            for _ in &d.cpus {
-                let n = per_letter.entry(letter.clone()).or_default();
-                core_ids.push(format!("{letter}{n}"));
-                *n += 1;
-            }
-        }
-        let mut smc = smc::Smc::open();
-        let fan_count = smc.as_mut().and_then(|s| s.read("FNum")).unwrap_or(0.0) as usize;
-        let mut sub = ioreport::Subscription::new(IOREPORT_GROUPS);
-        if let Some(s) = sub.as_mut() {
-            s.sample();
-        }
-        Sampler {
-            defs,
-            core_ids,
-            ticks,
-            sub,
-            tables: ioreg::dvfs_tables(),
-            chans: None,
-            gpu_table: Vec::new(),
-            smc,
-            smc_temps: None,
-            fan_count: fan_count.min(4),
-            hid: None,
-            gpu_cores: ioreg::gpu_info().cores,
-            procs: procs::Procs::default(),
-            want_procs: false,
-            seq: 0,
-            last: Instant::now(),
-        }
-    }
-
-    fn resolve(&mut self, chans: &[Channel]) {
-        if self.chans.is_some() {
-            return;
-        }
-        let complexes: Vec<String> = chans
-            .iter()
-            .filter(|c| c.subgroup == "CPU Complex Performance States")
-            .map(|c| c.name.clone())
-            .filter(|n| n.contains("CPU") && !n.contains("CPM"))
-            .collect();
-        let core_chans: Vec<&Channel> = chans
-            .iter()
-            .filter(|c| c.subgroup == "CPU Core Performance States")
-            .collect();
-        let mut out = Vec::new();
-        for d in &self.defs {
-            let prefix = format!("{}CPU", d.kind);
-            let mut mine: Vec<&String> = complexes
-                .iter()
-                .filter(|c| c.starts_with(&prefix))
-                .collect();
-            mine.sort();
-            let complex = mine.get(d.kind_index).map(|s| s.to_string());
-            let mut cores = vec![None; d.cpus.len()];
-            let mut table = Vec::new();
-            if let Some(cx) = &complex {
-                for c in &core_chans {
-                    if let Some((owner, i)) = agg::split_core_channel(&c.name, &complexes)
-                        && owner == cx
-                        && i < cores.len()
-                    {
-                        cores[i] = Some(c.name.clone());
-                    }
-                }
-                let n = chans
-                    .iter()
-                    .find(|c| &c.name == cx && c.subgroup == "CPU Complex Performance States")
-                    .and_then(states_of)
-                    .map(|s| agg::active_count(s))
-                    .unwrap_or(0);
-                if let Some(t) = agg::pick_table(&self.tables, n, d.kind_index) {
-                    table = t.clone();
-                }
-            }
-            out.push(ClusterChans {
-                complex,
-                cores,
-                table,
-            });
-        }
-        let gpu_n = chans
-            .iter()
-            .find(|c| c.name == "GPUPH")
-            .and_then(states_of)
-            .map(|s| agg::active_count(s))
-            .unwrap_or(0);
-        self.gpu_table = agg::gpu_table(&self.tables, gpu_n)
-            .cloned()
-            .unwrap_or_default();
-        self.chans = Some(out);
-    }
-
-    /// SMC temperature keys by kind letter ('p','m','e','g'), sorted.
-    fn smc_temp_keys(&mut self) -> HashMap<char, Vec<String>> {
-        if let Some(k) = &self.smc_temps {
-            return k.clone();
-        }
-        let mut map: HashMap<char, Vec<String>> = HashMap::new();
-        if let Some(s) = self.smc.as_mut() {
-            for i in 0..s.key_count() {
-                let Some(k) = s.key_at(i) else { continue };
-                let b = k.as_bytes();
-                if b.len() == 4
-                    && b[0] == b'T'
-                    && matches!(b[1], b'p' | b'm' | b'e' | b'g')
-                    && s.read(&k).is_some_and(|v| v > 5.0 && v < 130.0)
-                {
-                    map.entry(b[1] as char).or_default().push(k);
-                }
-            }
-        }
-        for v in map.values_mut() {
-            v.sort();
-        }
-        self.smc_temps = Some(map.clone());
-        map
-    }
-
-    /// Take one sample (the interval is the time since the previous call).
-    pub fn sample(&mut self) -> Sample {
-        let now = Instant::now();
-        let wall_dt = now.duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.seq += 1;
-        let mut s = Sample {
-            seq: self.seq,
-            time: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0),
-            dt: wall_dt,
-            ..Default::default()
-        };
-
-        let ticks = mach::cpu_ticks();
-        let usage = mach::usage(&self.ticks, &ticks);
-        self.ticks = ticks;
-
-        let (chans, dt) = self
-            .sub
-            .as_mut()
-            .and_then(|x| x.sample())
-            .unwrap_or_default();
-        if dt > 0.0 {
-            s.dt = dt;
-            self.resolve(&chans);
-        }
-        let temps = self.read_temps();
-        self.fill_cpu(&mut s, &usage, &chans, dt, &temps);
-        self.fill_rest(&mut s, &chans, dt, &temps);
-        s
-    }
-
-    fn fill_cpu(
-        &self,
-        s: &mut Sample,
-        usage: &[f64],
-        chans: &[Channel],
-        dt: f64,
-        temps: &HashMap<char, Vec<f64>>,
-    ) {
-        let states = |sub: &str, name: &str| -> Option<&StateList> {
-            chans
-                .iter()
-                .find(|c| c.subgroup == sub && c.name == name)
-                .and_then(states_of)
-        };
-        let w = |name: &str| agg::watts(chans, name, dt);
-        let rcs = self.chans.clone().unwrap_or_default();
-        let fallback_t = temps.get(&'*').and_then(|v| agg::max_f(v.iter().copied()));
-        let mut di = 0;
-        for (ci, d) in self.defs.iter().enumerate() {
-            let rc = rcs.get(ci).cloned().unwrap_or_default();
-            let has_table = !rc.table.is_empty();
-            let mhz = |st: Option<&StateList>| st.and_then(|st| agg::avg_mhz(st, &rc.table));
-            let fmin = rc.table.first().map(|&m| m as f64 / 1000.0);
-            let cl_mhz = rc
-                .complex
-                .as_deref()
-                .and_then(|c| mhz(states("CPU Complex Performance States", c)));
-            // Sensors of this kind, split across the clusters of the kind,
-            // then across the cluster's cores (an approximation).
-            let kind_temps = temps
-                .get(&d.kind.to_ascii_lowercase())
-                .cloned()
-                .unwrap_or_default();
-            let same_kind = self.defs.iter().filter(|x| x.kind == d.kind).count();
-            let my_temps = agg::chunks(&kind_temps, same_kind.max(1))
-                .get(d.kind_index)
-                .cloned()
-                .unwrap_or_default();
-            let core_temps = agg::chunks(&my_temps, d.cpus.len());
-            let mut cl = Cluster {
-                id: d.id.clone(),
-                name: d.name.clone(),
-                label: d.label.clone(),
-                ghz: if has_table {
-                    cl_mhz.map(|m| m / 1000.0).or(fmin)
-                } else {
-                    None
-                },
-                ghz_min: fmin,
-                ghz_max: rc.table.last().map(|&m| m as f64 / 1000.0),
-                temp: agg::max_f(my_temps.iter().copied()).or(fallback_t),
-                watts: rc.complex.as_deref().and_then(w),
-                ..Default::default()
-            };
-            let mut us = Vec::new();
-            for (k, &cpu) in d.cpus.iter().enumerate() {
-                let u = usage.get(cpu).copied().unwrap_or(0.0);
-                us.push(u);
-                let ghz = rc
-                    .cores
-                    .get(k)
-                    .cloned()
-                    .flatten()
-                    .and_then(|c| mhz(states("CPU Core Performance States", &c)))
-                    .map(|m| m / 1000.0)
-                    .or(fmin);
-                let watts = rc.complex.as_deref().and_then(|cx| {
-                    w(&format!("{cx}_{k}"))
-                        .or_else(|| w(&format!("{}_{k}", cx.replacen("CPU", "ACC", 1))))
-                });
-                let t = core_temps
-                    .get(k)
-                    .and_then(|v| agg::max_f(v.iter().copied()))
-                    .or(cl.temp);
-                s.cores.push(Core {
-                    id: self.core_ids.get(di).cloned().unwrap_or_default(),
-                    cluster: ci,
-                    usage: u,
-                    ghz: if has_table { ghz } else { None },
-                    temp: t,
-                    watts,
-                });
-                cl.cores.push(di);
-                di += 1;
-            }
-            cl.usage = agg::mean(&us).unwrap_or(0.0);
-            s.clusters.push(cl);
-        }
-        let us: Vec<f64> = s.cores.iter().map(|c| c.usage).collect();
-        s.cpu = agg::mean(&us).unwrap_or(0.0);
-        let ct: Vec<(&str, f64)> = s
-            .cores
-            .iter()
-            .filter_map(|c| c.temp.map(|t| (c.id.as_str(), t)))
-            .collect();
-        s.temp_max = agg::max_f(ct.iter().map(|x| x.1));
-        s.temp_avg = agg::mean(&ct.iter().map(|x| x.1).collect::<Vec<_>>());
-        s.hottest = ct
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|x| x.0.to_string());
-    }
-
-    fn fill_rest(
-        &mut self,
-        s: &mut Sample,
-        chans: &[Channel],
-        dt: f64,
-        temps: &HashMap<char, Vec<f64>>,
-    ) {
-        let states = |sub: &str, name: &str| -> Option<&StateList> {
-            chans
-                .iter()
-                .find(|c| c.subgroup == sub && c.name == name)
-                .and_then(states_of)
-        };
-        let w = |name: &str| agg::watts(chans, name, dt);
-
-        let g = ioreg::gpu_info();
-        let gph = states("GPU Performance States", "GPUPH");
-        let gt = &self.gpu_table;
-        s.gpu = Gpu {
-            usage: g
-                .utilization
-                .map(|u| (u / 100.0).clamp(0.0, 1.0))
-                .or_else(|| gph.and_then(|st| agg::active_fraction(st))),
-            ghz: gph
-                .and_then(|st| agg::avg_mhz(st, gt))
-                .or(gt.first().map(|&m| m as f64))
-                .map(|m| m / 1000.0),
-            ghz_max: gt.last().map(|&m| m as f64 / 1000.0),
-            watts: w("GPU Energy").or_else(|| w("GPU")),
-            cores: self.gpu_cores.or(g.cores),
-            temp: temps.get(&'g').and_then(|v| agg::max_f(v.iter().copied())),
-        };
-
-        if let Some(v) = mach::vm() {
-            s.mem = Memory {
-                total: v.total,
-                used: v.used,
-                compressed: v.compressed,
-                swap: v.swap_used,
-                bandwidth: states("DCS BW", "AMCC RD+WR")
-                    .and_then(|st| agg::histogram_mean_gbs(st)),
-            };
-        }
-
-        let rails = [w("CPU Energy"), s.gpu.watts, w("ANE"), w("DRAM")];
-        s.power = Power {
-            cpu: rails[0],
-            gpu: rails[1],
-            ane: rails[2],
-            dram: rails[3],
-            package: rails
-                .iter()
-                .any(Option::is_some)
-                .then(|| rails.iter().flatten().sum()),
-            system: self
-                .smc
-                .as_mut()
-                .and_then(|x| x.read("PSTR"))
-                .filter(|v| *v >= 0.0),
-        };
-
-        s.extra.thermal = thermal_level();
-        s.extra.load = mach::loadavg();
-        if let Some(smc) = self.smc.as_mut() {
-            s.extra.fans = (0..self.fan_count)
-                .filter_map(|i| smc.read(&format!("F{i}Ac")))
-                .collect();
-        }
-        if self.want_procs {
-            s.extra.procs = self.procs.top(8);
-        }
-    }
-
-    /// Temperature readings: SMC per kind letter ('p','m','e','g'), plus
-    /// '*' for the IOHID die sensors when SMC has none for the CPU.
-    fn read_temps(&mut self) -> HashMap<char, Vec<f64>> {
-        let keys = self.smc_temp_keys();
-        let mut out: HashMap<char, Vec<f64>> = HashMap::new();
-        if let Some(smc) = self.smc.as_mut() {
-            for (k, list) in &keys {
-                let v: Vec<f64> = list
-                    .iter()
-                    .filter_map(|key| smc.read(key))
-                    .filter(|v| *v > 5.0 && *v < 130.0)
-                    .collect();
-                if !v.is_empty() {
-                    out.insert(*k, v);
-                }
-            }
-        }
-        let has_cpu = self
-            .defs
-            .iter()
-            .any(|d| out.contains_key(&d.kind.to_ascii_lowercase()));
-        if !has_cpu {
-            if self.hid.is_none() {
-                self.hid = hid::Hid::open();
-            }
-            if let Some(h) = &self.hid {
-                let v: Vec<f64> = h
-                    .read()
-                    .into_iter()
-                    .filter(|(n, _)| n.contains("tdie"))
-                    .map(|x| x.1)
-                    .collect();
-                if !v.is_empty() {
-                    out.insert('*', v);
-                }
-            }
-        }
-        out
-    }
-}
-
 /// The system thermal pressure level (notify
 /// "com.apple.system.thermalpressurelevel").
 pub fn thermal_level() -> Option<String> {
@@ -778,6 +419,9 @@ impl History {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Sample> + ExactSizeIterator {
         self.buf.iter()
     }
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
     pub fn set_capacity(&mut self, cap: usize) {
         self.cap = cap.max(1);
         while self.buf.len() > self.cap {
@@ -787,114 +431,6 @@ impl History {
     /// One value per sample (oldest first) from `f`.
     pub fn series(&self, f: impl Fn(&Sample) -> Option<f64>) -> Vec<Option<f64>> {
         self.buf.iter().map(f).collect()
-    }
-}
-
-// ---------------------------------------------------------------- background
-
-/// A sampler thread that fills a shared history while running.
-pub struct Monitor {
-    shared: Arc<Mutex<Shared>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-struct Shared {
-    history: History,
-    running: bool,
-    interval: Duration,
-    want_procs: bool,
-}
-
-impl Monitor {
-    pub fn new(cap: usize) -> Monitor {
-        Monitor {
-            shared: Arc::new(Mutex::new(Shared {
-                history: History::new(cap),
-                running: false,
-                interval: Duration::from_secs(1),
-                want_procs: false,
-            })),
-            thread: None,
-        }
-    }
-
-    pub fn set_want_procs(&self, on: bool) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.want_procs = on;
-        }
-    }
-
-    /// Start sampling every `interval` (just updates the interval if running).
-    pub fn start(&mut self, interval: Duration) {
-        {
-            let Ok(mut s) = self.shared.lock() else {
-                return;
-            };
-            s.interval = interval;
-            if s.running {
-                return;
-            }
-            s.running = true;
-        }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        let shared = self.shared.clone();
-        self.thread = std::thread::Builder::new()
-            .name("tourbillon-perf".into())
-            .spawn(move || run_monitor(shared))
-            .ok();
-    }
-
-    pub fn stop(&mut self) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.running = false;
-        }
-    }
-
-    pub fn running(&self) -> bool {
-        self.shared.lock().map(|s| s.running).unwrap_or(false)
-    }
-
-    pub fn latest(&self) -> Option<Sample> {
-        self.shared.lock().ok()?.history.latest().cloned()
-    }
-
-    pub fn history(&self) -> Vec<Sample> {
-        self.shared
-            .lock()
-            .map(|s| s.history.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-}
-
-fn run_monitor(shared: Arc<Mutex<Shared>>) {
-    let mut sampler = Sampler::new();
-    let running = |sh: &Arc<Mutex<Shared>>| sh.lock().map(|s| s.running).unwrap_or(false);
-    loop {
-        let (interval, procs) = match shared.lock() {
-            Ok(s) if s.running => (s.interval, s.want_procs),
-            _ => return,
-        };
-        let t0 = Instant::now();
-        // Sleep in short steps so stop() takes effect quickly.
-        while t0.elapsed() < interval {
-            std::thread::sleep(Duration::from_millis(50).min(interval));
-            if !running(&shared) {
-                return;
-            }
-        }
-        sampler.want_procs = procs;
-        let s = sampler.sample();
-        if let Ok(mut sh) = shared.lock() {
-            sh.history.push(s);
-        }
-    }
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -970,16 +506,30 @@ mod tests {
         assert!(j["power"]["package"].is_null());
     }
 
-    /// Live read on this Mac; prints the sample for eyeballing
-    /// (`cargo test live_sample -- --nocapture`).
     #[test]
-    fn live_sample() {
-        let mut s = Sampler::new();
-        std::thread::sleep(Duration::from_millis(300));
-        let x = s.sample();
-        assert!(!x.cores.is_empty());
-        assert!((0.0..=1.0).contains(&x.cpu));
-        assert!(x.mem.total > 0);
-        eprintln!("{}", serde_json::to_string(&x).unwrap());
+    fn sanitize_non_finite() {
+        let mut s = Sample {
+            cpu: f64::NAN,
+            temp_max: Some(f64::INFINITY),
+            cores: vec![Core {
+                usage: f64::NAN,
+                ghz: Some(f64::NAN),
+                temp: Some(50.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.power.package = Some(f64::NEG_INFINITY);
+        s.extra.fans = vec![f64::NAN, 1200.0];
+        s.sanitize();
+        assert_eq!(s.cpu, 0.0);
+        assert_eq!(s.temp_max, None);
+        assert_eq!(s.cores[0].usage, 0.0);
+        assert_eq!(s.cores[0].ghz, None);
+        assert_eq!(s.cores[0].temp, Some(50.0));
+        assert_eq!(s.power.package, None);
+        assert_eq!(s.extra.fans, vec![1200.0]);
+        let j = serde_json::to_string(&s).unwrap();
+        assert!(!j.contains("NaN"));
     }
 }

@@ -227,12 +227,18 @@ approximation and the cluster / overall max are the honest numbers.
 Performance picks the values, turns it off, or enables the accent). Click it, or type `/perf` in the
 launcher, for the Performance panel: tabs CPU · GPU · Memory · Power with live numbers, a big number, the
 page's items and an always-on 60 s graph. ←→ page, ↑↓ item, ⏎/⇥ graph metric, hover for exact values,
-⌥P pause, Esc back to “/” (or close), a click outside closes. Sampling runs once a second and only while
-the readout or the panel is showing.
+⌥P pause, Esc back to “/” (or close), a click outside closes. The readout appears only on a display with
+a camera notch. Sampling runs once a second and only while the readout or the panel can be seen (not
+with the displays asleep, the session switched away, or both chips set to Nothing), and reads only
+what is shown: the default chips (CPU %, package W) cost ≈ 0.7 % of one core; the open panel (clocks,
+bandwidth, temperatures) ≈ 1.5 %. `tourbillon probe --cost [secs] [needs]` measures it.
 
 **In a terminal.** `tourbillon watch` opens a btop-style TUI (cpu graph + cores list, mem, gpu, power,
 optional extra box). Ctrl-C quits; the bottom row is left empty. Unlisted keys: `1`–`5` toggle the boxes,
 ↑↓ + ⏎ core detail, `s` sort, `+`/`-` interval (250 ms … 4 s), `a` accent, `p` pause, `?` help.
+
+Tourbillon.app bundles the tool (`Contents/Helpers/tourbillon`); Settings › Performance › *Install
+command-line tool* links it into `~/.local/bin` (no admin rights). Or build it yourself:
 
 ```sh
 cargo install --path . --bin tourbillon   # -> ~/.cargo/bin/tourbillon

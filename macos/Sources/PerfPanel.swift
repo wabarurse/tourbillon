@@ -458,7 +458,7 @@ final class PerfPanelView: NSView {
                 let br = NSRect(x: colR.midX - 7, y: yy + 3, width: 14, height: 40)
                 if draw {
                     NSColor(white: 1, alpha: 0.1).setFill(); NSBezierPath(roundedRect: br, xRadius: 2, yRadius: 2).fill()
-                    let fh = br.height * CGFloat(max(0, min(1, c.usage)))
+                    let fh = br.height * CGFloat(max(0, min(1, c.usage ?? 0)))
                     (Fmt.hotL(c.usage) && accent ? PStyle.accent : NSColor(white: 1, alpha: 0.78)).setFill()
                     NSGraphicsContext.saveGraphicsState()
                     NSBezierPath(roundedRect: br, xRadius: 2, yRadius: 2).addClip()
@@ -636,13 +636,13 @@ final class PerfPanelView: NSView {
     // MARK: tips
 
     private func cluTip(_ cl: PerfCluster) -> String {
-        "\(cl.name) cluster · avg \(Fmt.f1(cl.usage * 100)) % · \(Fmt.f3(cl.ghz)) GHz (shared clock) · max \(Fmt.f1(cl.temp)) °C"
+        "\(cl.name) cluster · avg \(Fmt.f1(cl.usage.map { $0 * 100 })) % · \(Fmt.f3(cl.ghz)) GHz (shared clock) · max \(Fmt.f1(cl.temp)) °C"
             + (cl.watts.map { " · \(Fmt.f2($0)) W" } ?? "")
     }
 
     private func coreTip(_ c: PerfCore, _ i: Int) -> String {
         let tmax = hist.compactMap { $0.cores[safe: i]?.temp }.max()
-        return "\(c.id) · \(Fmt.f1(c.usage * 100)) % · \(Fmt.f3(c.ghz)) GHz · \(Fmt.f1(c.temp)) °C (max \(Fmt.f1(tmax)))"
+        return "\(c.id) · \(Fmt.f1(c.usage.map { $0 * 100 })) % · \(Fmt.f3(c.ghz)) GHz · \(Fmt.f1(c.temp)) °C (max \(Fmt.f1(tmax)))"
             + (c.watts.map { " · \(Fmt.f2($0)) W" } ?? "") + " · °C per core is approximate"
     }
 

@@ -19,10 +19,12 @@ unsafe extern "C" {
 
 const EVENT_TEMPERATURE: i64 = 15;
 
+/// Fields drop in declaration order: the services array is released before
+/// the client that vended it.
 pub struct Hid {
-    _client: Owned,
     services: Owned,
     names: Vec<String>,
+    _client: Owned,
 }
 
 // SAFETY: used from one thread at a time.
@@ -51,9 +53,9 @@ impl Hid {
                 })
                 .collect();
             Some(Hid {
-                _client: client,
                 services,
                 names,
+                _client: client,
             })
         }
     }

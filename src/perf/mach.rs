@@ -76,8 +76,7 @@ pub fn cpu_ticks() -> Vec<(u64, u64)> {
     let mut cnt: libc::mach_msg_type_number_t = 0;
     // SAFETY: host_processor_info allocates `info` (cnt ints) which we free.
     unsafe {
-        #[allow(deprecated)]
-        let host = libc::mach_host_self();
+        let host = host();
         if libc::host_processor_info(
             host,
             libc::PROCESSOR_CPU_LOAD_INFO,
@@ -137,28 +136,41 @@ pub fn used_bytes(internal: u64, purgeable: u64, wired: u64, compressor: u64, pa
     (internal.saturating_sub(purgeable) + wired + compressor) * page
 }
 
-pub fn vm() -> Option<Vm> {
-    let total = sysctl_u64("hw.memsize")?;
-    let page = sysctl_u64("hw.pagesize").unwrap_or(16384);
+/// The host port, looked up once (each `mach_host_self` call adds a send
+/// right that would otherwise need `mach_port_deallocate`).
+fn host() -> libc::mach_port_t {
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: plain Mach call.
+    #[allow(deprecated)]
+    *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
+}
+
+fn vm_stats() -> Option<libc::vm_statistics64> {
     // SAFETY: host_statistics64 fills a vm_statistics64 of HOST_VM_INFO64_COUNT ints.
-    let st = unsafe {
+    unsafe {
         let mut st: libc::vm_statistics64 = std::mem::zeroed();
         let mut cnt = (std::mem::size_of::<libc::vm_statistics64>()
             / std::mem::size_of::<libc::integer_t>())
             as libc::mach_msg_type_number_t;
-        #[allow(deprecated)]
-        let host = libc::mach_host_self();
-        if libc::host_statistics64(
-            host,
+        let r = libc::host_statistics64(
+            host(),
             libc::HOST_VM_INFO64,
             &mut st as *mut _ as *mut libc::integer_t,
             &mut cnt,
-        ) != 0
-        {
-            return None;
-        }
-        st
-    };
+        );
+        (r == 0).then_some(st)
+    }
+}
+
+pub fn vm() -> Option<Vm> {
+    static SIZES: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let (total, page) = (*SIZES.get_or_init(|| {
+        Some((
+            sysctl_u64("hw.memsize")?,
+            sysctl_u64("hw.pagesize").unwrap_or(16384),
+        ))
+    }))?;
+    let st = vm_stats()?;
     let used = used_bytes(
         st.internal_page_count as u64,
         st.purgeable_count as u64,

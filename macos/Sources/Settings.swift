@@ -508,7 +508,7 @@ struct PerfTab: View {
                     HStack { MonoIcon(symbol: "flame"); Text("Accent for hot / high load (≥ 80 °C, ≥ 90 %)") }
                 }
             } header: { Text("Island shoulders") } footer: {
-                Text("Click the readout, or type /perf in the launcher, to open the Performance panel. Samples once a second, only while the readout or the panel is showing.")
+                Text("Shown only on a display with a camera notch. Click the readout, or type /perf in the launcher, to open the Performance panel. Samples once a second, only while the readout or the panel can be seen.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
@@ -522,12 +522,73 @@ struct PerfTab: View {
                     .help(e.3)
                 }
             } header: { Text("Extras (shown under the panel's page)") }
-            HStack {
-                Text("In a terminal: tourbillon watch").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer()
+            Section {
+                LabeledContent {
+                    Button("Install command-line tool") { cliMessage = CLITool.install() }
+                } label: {
+                    HStack { MonoIcon(symbol: "terminal"); Text("tourbillon watch in a terminal") }
+                }
+                if let m = cliMessage {
+                    Text(m).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            } header: { Text("Terminal") } footer: {
+                Text("Links the tool bundled in Tourbillon.app into ~/.local/bin (no admin rights needed). Ctrl-C quits it.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+    }
+    @State private var cliMessage: String?
+}
+
+/// Installs the bundled `tourbillon` CLI as a symlink in ~/.local/bin.
+enum CLITool {
+    static var bundled: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/tourbillon") }
+
+    /// Returns a message for the user.
+    static func install() -> String {
+        let fm = FileManager.default
+        let src = bundled
+        guard fm.isExecutableFile(atPath: src.path) else {
+            return "This build has no bundled tool (build with scripts/build-app.sh), or use: cargo install --path . --bin tourbillon"
+        }
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
+        let dst = dir.appendingPathComponent("tourbillon")
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let attrs = try? fm.attributesOfItem(atPath: dst.path) {
+                guard attrs[.type] as? FileAttributeType == .typeSymbolicLink else {
+                    return "~/.local/bin/tourbillon already exists and is not a link; remove it first."
+                }
+                try fm.removeItem(at: dst)
+            }
+            try fm.createSymbolicLink(at: dst, withDestinationURL: src)
+        } catch {
+            return "Couldn't install: \(error.localizedDescription)"
+        }
+        var msg = "Installed ~/.local/bin/tourbillon → \(src.path). Run: tourbillon watch"
+        if !onPath(dir.path) {
+            msg += "\n~/.local/bin is not on your PATH. Add this to ~/.zshrc: export PATH=\"$HOME/.local/bin:$PATH\""
+        }
+        return msg
+    }
+
+    /// Whether `dir` is on the PATH of the user's interactive login shell.
+    static func onPath(_ dir: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        p.arguments = ["-ilc", "printf '\\n%s' \"$PATH\""]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return true }
+        let deadline = Date().addingTimeInterval(3)
+        while p.isRunning && Date() < deadline { usleep(20_000) }
+        if p.isRunning { p.terminate(); return true }   // unknown: don't nag
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let path = text.split(separator: "\n").last.map(String.init) ?? ""
+        return path.split(separator: ":").contains { $0 == dir || $0 == "~/.local/bin" }
     }
 }
 

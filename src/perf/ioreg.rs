@@ -102,6 +102,46 @@ pub fn gpu_info() -> GpuInfo {
     g
 }
 
+/// The GPU's IOAccelerator service, looked up once and read each sample.
+pub struct GpuReader {
+    svc: cf::IoObject,
+    pub cores: Option<u32>,
+}
+
+// SAFETY: an io_object_t is a Mach port name, usable from any thread.
+unsafe impl Send for GpuReader {}
+
+impl GpuReader {
+    pub fn open() -> Option<GpuReader> {
+        let svcs = cf::services("IOAccelerator");
+        let pick = svcs
+            .iter()
+            .copied()
+            .find(|&s| cf::property(s, "PerformanceStatistics").is_some());
+        let others: Vec<_> = svcs.iter().copied().filter(|&s| Some(s) != pick).collect();
+        cf::release_all(&others);
+        let svc = pick?;
+        // SAFETY: owned property.
+        let cores = cf::property(svc, "gpu-core-count")
+            .and_then(|p| unsafe { cf::number_i64(p.get()) })
+            .map(|v| v as u32);
+        Some(GpuReader { svc, cores })
+    }
+
+    /// "Device Utilization %" (0–100).
+    pub fn utilization(&self) -> Option<f64> {
+        let p = cf::property(self.svc, "PerformanceStatistics")?;
+        // SAFETY: owned dictionary property.
+        unsafe { cf::number_i64(cf::dict_get(p.get(), "Device Utilization %")) }.map(|v| v as f64)
+    }
+}
+
+impl Drop for GpuReader {
+    fn drop(&mut self) {
+        cf::release_all(&[self.svc]);
+    }
+}
+
 /// Key names of PerformanceStatistics (probe only).
 pub fn gpu_stat_keys() -> Vec<String> {
     let svcs = cf::services("IOAccelerator");

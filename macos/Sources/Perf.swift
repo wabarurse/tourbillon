@@ -7,18 +7,20 @@ import AppKit
 
 // MARK: - samples (mirror of perf::Sample)
 
-struct PerfCore: Decodable { var id: String; var cluster: Int; var usage: Double; var ghz: Double?; var temp: Double?; var watts: Double? }
+// Plain numbers are optional too: a non-finite value (sanitised to 0 in Rust)
+// must never make a whole sample fail to decode.
+struct PerfCore: Decodable { var id: String; var cluster: Int; var usage: Double?; var ghz: Double?; var temp: Double?; var watts: Double? }
 struct PerfCluster: Decodable {
-    var id: String; var name: String; var label: String; var usage: Double
+    var id: String; var name: String; var label: String; var usage: Double?
     var ghz: Double?; var ghz_min: Double?; var ghz_max: Double?; var temp: Double?; var watts: Double?; var cores: [Int]
 }
 struct PerfGpu: Decodable { var usage: Double?; var ghz: Double?; var ghz_max: Double?; var watts: Double?; var cores: UInt32?; var temp: Double? }
 struct PerfMem: Decodable { var total: UInt64; var used: UInt64; var compressed: UInt64; var swap: UInt64; var bandwidth: Double? }
 struct PerfPower: Decodable { var cpu: Double?; var gpu: Double?; var ane: Double?; var dram: Double?; var package: Double?; var system: Double? }
-struct PerfProc: Decodable { var pid: Int32; var name: String; var cpu: Double }
+struct PerfProc: Decodable { var pid: Int32; var name: String; var cpu: Double? }
 struct PerfExtra: Decodable { var thermal: String?; var fans: [Double]; var load: [Double]?; var procs: [PerfProc] }
 struct PerfSample: Decodable {
-    var seq: UInt64; var time: Double; var dt: Double; var cpu: Double
+    var seq: UInt64; var time: Double?; var dt: Double?; var cpu: Double?
     var temp_max: Double?; var temp_avg: Double?; var hottest: String?
     var clusters: [PerfCluster]; var cores: [PerfCore]
     var gpu: PerfGpu; var mem: PerfMem; var power: PerfPower; var extra: PerfExtra
@@ -31,7 +33,9 @@ func gb(_ b: UInt64) -> Double { Double(b) / 1_073_741_824 }
 
 // MARK: - sampling lifecycle
 
-/// Samples only while someone shows them (the panel or the shoulders), once a second.
+/// Samples only while someone shows the numbers ("panel", "shoulders"), once
+/// a second, and reads only what they need (temperatures when the panel or a
+/// "max °C" chip shows, extras only in the panel).
 final class PerfModel {
     static let shared = PerfModel()
     private(set) var history: [PerfSample] = []
@@ -40,10 +44,22 @@ final class PerfModel {
     private var users = Set<String>()
     private var timer: Timer?
     private var lastSeq: UInt64 = 0
+    private var startedNeeds: UInt32?
     private var observers: [UUID: () -> Void] = [:]
     var config = PerfConfig.defaults { didSet { if config != oldValue { restartIfNeeded() } } }
 
-    var wantsProcs: Bool { config.extras.contains("procs") }
+    /// Bits for `tb_perf_start`: 1 temperatures, 2 extras, 4 processes,
+    /// 8 clocks + bandwidth (the panel only; the default chips need none).
+    var needs: UInt32 {
+        let panel = users.contains("panel")
+        let tempChip = users.contains("shoulders") && (config.left == "temp" || config.right == "temp")
+        var n: UInt32 = 0
+        if panel || tempChip { n |= 1 }
+        if panel && !config.extras.isEmpty { n |= 2 }
+        if panel && config.extras.contains("procs") { n |= 4 }
+        if panel { n |= 8 }
+        return n
+    }
 
     @discardableResult
     func observe(_ f: @escaping () -> Void) -> UUID {
@@ -57,26 +73,33 @@ final class PerfModel {
         let before = !users.isEmpty
         if on { users.insert(who) } else { users.remove(who) }
         let after = !users.isEmpty
-        if after && !before { start() } else if !after && before { stop() }
+        if after && !before { start() } else if !after && before { stop() } else { restartIfNeeded() }
     }
 
     func togglePause() {
         paused.toggle()
-        if paused { Core.perfStop(); timer?.invalidate(); timer = nil } else if !users.isEmpty { start() }
+        if paused { stop() } else if !users.isEmpty { start() }
         notify()
     }
 
-    private func restartIfNeeded() { if !users.isEmpty && !paused { Core.perfStart(intervalMs: 1000, procs: wantsProcs) } }
+    /// Pass changed needs on (cheap: the sampler keeps running).
+    private func restartIfNeeded() {
+        guard !users.isEmpty, !paused, startedNeeds != needs else { return }
+        startedNeeds = needs
+        Core.perfStart(intervalMs: 1000, needs: needs)
+    }
 
     private func start() {
         guard !paused else { return }
-        Core.perfStart(intervalMs: 1000, procs: wantsProcs)
-        if history.isEmpty || Date().timeIntervalSince1970 - (latest?.time ?? 0) > 5 {
-            history = Core.perfHistory()
-            lastSeq = latest?.seq ?? 0
-        }
+        startedNeeds = needs
+        Core.perfStart(intervalMs: 1000, needs: needs)
+        // A (re)started run begins empty; never show the previous run's data.
+        history = Core.perfHistory()
+        lastSeq = latest?.seq ?? 0
         timer?.invalidate()
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
+        // Cheap poll of the sample counter; JSON only when it changed.
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
+        t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
         notify()
@@ -84,14 +107,18 @@ final class PerfModel {
 
     private func stop() {
         Core.perfStop()
+        startedNeeds = nil
         timer?.invalidate()
         timer = nil
+        if !paused {
+            history.removeAll()
+            lastSeq = 0
+        }
     }
 
     private func poll() {
-        guard let s = Core.perfLatest(), s.seq != lastSeq else { return }
-        // A restarted sampler counts from 1 again.
-        if s.seq < lastSeq { history.removeAll() }
+        let seq = Core.perfSeq()
+        guard seq != 0, seq != lastSeq, let s = Core.perfLatest() else { return }
         lastSeq = s.seq
         history.append(s)
         if history.count > 60 { history.removeFirst(history.count - 60) }
@@ -236,7 +263,7 @@ final class ShoulderChips {
     }
 }
 
-// MARK: - the closed island with chips (always on screen while enabled)
+// MARK: - the closed island with chips
 
 final class ShoulderWindow: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -244,6 +271,10 @@ final class ShoulderWindow: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
+/// The readout beside the notch while the island is closed. Only on a display
+/// with a real camera notch, and it samples only while it can actually be
+/// seen: displays awake, session active, window not occluded, at least one
+/// chip that isn't "Nothing".
 final class ShoulderController {
     let window = ShoulderWindow(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let island = IslandView(content: FlippedView())
@@ -253,9 +284,12 @@ final class ShoulderController {
     private var notch = Notch(rect: .zero, radius: 11, hardware: true)
     private var slot: CGFloat = 0
     private var observer: UUID?
-    /// False while the launcher island covers the notch.
+    /// True while the launcher island covers the notch (it draws the same chips).
     private(set) var suspended = false
     private var config = PerfConfig.defaults
+    private var screensAwake = true
+    private var sessionActive = true
+    private var occluded = false
 
     init() {
         window.isOpaque = false
@@ -272,25 +306,46 @@ final class ShoulderController {
         root.addSubview(click)
         window.contentView = root
         click.onClick = { [weak self] in self?.onOpen?() }
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.slot = -1; self?.refresh()
+        }
+        nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
+            guard let self, self.window.isVisible else { return }
+            self.occluded = !self.window.occlusionState.contains(.visible)
+            self.updateSampling()
+        }
+        let ws = NSWorkspace.shared.notificationCenter
+        let flags: [(Notification.Name, (ShoulderController) -> Void)] = [
+            (NSWorkspace.screensDidSleepNotification, { $0.screensAwake = false }),
+            (NSWorkspace.screensDidWakeNotification, { $0.screensAwake = true }),
+            (NSWorkspace.sessionDidResignActiveNotification, { $0.sessionActive = false }),
+            (NSWorkspace.sessionDidBecomeActiveNotification, { $0.sessionActive = true }),
+        ]
+        for (name, f) in flags {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                f(self)
+                self.refresh()
+            }
         }
     }
 
-    /// The screen the readout lives on: the one with a camera housing, else the main one.
+    /// The display with a hardware notch, if any (no fake pill elsewhere).
     static func screen() -> NSScreen? {
-        NSScreen.screens.first { $0.safeAreaInsets.top > 0 && $0.auxiliaryTopLeftArea != nil } ?? NSScreen.screens.first
+        NSScreen.screens.first { Notch.of($0).hardware }
     }
+
+    private var hasChip: Bool { config.left != "none" || config.right != "none" }
+
+    /// Whether the readout is on and has somewhere to be (ignores sleep/occlusion).
+    var enabled: Bool { config.shoulders && hasChip && ShoulderController.screen() != nil }
 
     func apply(_ cfg: PerfConfig) {
         config = cfg
         PerfModel.shared.config = cfg
-        PerfModel.shared.use("shoulders", cfg.shoulders)
-        if cfg.shoulders, observer == nil {
+        if observer == nil {
             observer = PerfModel.shared.observe { [weak self] in self?.refresh() }
-        } else if !cfg.shoulders {
-            PerfModel.shared.unobserve(observer)
-            observer = nil
         }
         slot = -1
         refresh()
@@ -298,7 +353,7 @@ final class ShoulderController {
 
     /// Closed shape for the launcher (wider while the readout shows).
     func closedShape(for n: Notch) -> Shape3 {
-        guard config.shoulders, let s = ShoulderController.screen(), Notch.of(s).rect == n.rect else {
+        guard enabled, n.hardware, let s = ShoulderController.screen(), Notch.of(s).rect == n.rect else {
             return Shape3(w: n.rect.width, h: n.rect.height, r: n.radius)
         }
         let w = ShoulderChips.closedWidth(notch: n.rect.width, slot: max(slot, ShoulderChips.slot(config, PerfModel.shared.latest)))
@@ -310,8 +365,16 @@ final class ShoulderController {
         refresh()
     }
 
+    /// Sample for the chips only while they can be seen (on the island
+    /// while suspended, else in this window).
+    private func updateSampling() {
+        let seen = enabled && screensAwake && sessionActive && (suspended || (window.isVisible && !occluded))
+        PerfModel.shared.use("shoulders", seen)
+    }
+
     func refresh() {
-        guard config.shoulders, !suspended, let screen = ShoulderController.screen() else {
+        defer { updateSampling() }
+        guard enabled, screensAwake, sessionActive, !suspended, let screen = ShoulderController.screen() else {
             window.orderOut(nil)
             return
         }
@@ -333,7 +396,10 @@ final class ShoulderController {
         }
         let cx = window.frame.width / 2
         chips.update(cfg: config, sample: PerfModel.shared.latest, centerX: cx, notchWidth: notch.rect.width, height: notch.rect.height)
-        if !window.isVisible { window.orderFrontRegardless() }
+        if !window.isVisible {
+            occluded = false   // until the occlusion notification says otherwise
+            window.orderFrontRegardless()
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 //! Unadvertised keys: 1–5 boxes, ↑↓ core, Enter detail, s sort, +/- interval,
 //! a accent, p pause, ? help, Esc closes overlays.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ratatui::buffer::Buffer;
@@ -10,7 +11,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-use tourbillon::perf::{History, Monitor, Sample};
+use tourbillon::perf::{History, Monitor, Needs, Sample};
 
 const INTERVALS: [u64; 5] = [250, 500, 1000, 2000, 4000];
 /// Samples kept for the graphs (enough for a 200-column braille graph).
@@ -899,30 +900,56 @@ impl App {
 
 // ---------------------------------------------------------------- run
 
+/// Set by SIGTERM / SIGHUP / an external SIGINT so the loop can restore the
+/// terminal before exiting (raw mode turns the Ctrl-C key itself into input).
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic (async-signal-safe).
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+}
+
 pub fn run() -> std::io::Result<()> {
+    install_signal_handlers();
     let mut terminal = ratatui::try_init()?;
     let r = run_loop(&mut terminal);
     ratatui::restore();
     r
 }
 
+fn needs(app: &App) -> Needs {
+    Needs {
+        temps: true,
+        extras: app.boxes.extra,
+        procs: app.boxes.extra,
+        detail: true,
+    }
+}
+
 fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     let mut app = App::new();
     let mut mon = Monitor::new(2);
-    let mut want = (app.interval(), app.boxes.extra);
-    mon.set_want_procs(want.1);
+    let mut want = (app.interval(), needs(&app));
+    mon.set_needs(want.1);
     mon.start(want.0);
     let mut seen = 0;
     let mut dirty = true;
-    while !app.quit {
-        let now = (app.interval(), app.boxes.extra);
+    while !app.quit && !SIGNALLED.load(Ordering::SeqCst) {
+        let now = (app.interval(), needs(&app));
         if now != want {
             want = now;
-            mon.set_want_procs(now.1);
+            mon.set_needs(now.1);
             if !app.paused {
                 mon.start(now.0);
             }
         }
+        // Pausing stops the sampler; both calls return immediately.
         if app.paused == mon.running() {
             if app.paused {
                 mon.stop()
@@ -930,9 +957,10 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
                 mon.start(app.interval())
             }
         }
-        if let Some(s) = mon.latest()
-            && s.seq != seen
-            && !app.paused
+        if !app.paused
+            && mon.seq() != 0
+            && mon.seq() != seen
+            && let Some(s) = mon.latest()
         {
             seen = s.seq;
             app.hist.push(s);
@@ -965,7 +993,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
 pub fn dump(keys: &str) -> String {
     let mut app = App::new();
     let mut s = tourbillon::perf::Sampler::new();
-    s.want_procs = true;
+    s.needs = Needs::ALL;
     for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(400));
         app.hist.push(s.sample());

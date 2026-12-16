@@ -178,8 +178,10 @@ enum Core {
     @discardableResult
     static func requestAccessibility() -> Bool { tb_request_accessibility() }
 
-    static func perfStart(intervalMs: UInt32 = 1000, procs: Bool = false) { tb_perf_start(intervalMs, procs) }
+    /// needs: 1 temperatures, 2 extras, 4 top processes, 8 clocks + bandwidth.
+    static func perfStart(intervalMs: UInt32 = 1000, needs: UInt32 = 0) { tb_perf_start(intervalMs, needs) }
     static func perfStop() { tb_perf_stop() }
+    static func perfSeq() -> UInt64 { tb_perf_seq() }
     static func perfLatest() -> PerfSample? { decode(PerfSample?.self, tb_perf_latest()) ?? nil }
     static func perfHistory() -> [PerfSample] { decode([PerfSample].self, tb_perf_history()) ?? [] }
 }

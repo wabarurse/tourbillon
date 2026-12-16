@@ -32,6 +32,10 @@ pub struct CFDictionaryKeyCallBacks {
 pub struct CFDictionaryValueCallBacks {
     _p: [u8; 0],
 }
+#[repr(C)]
+pub struct CFArrayCallBacks {
+    _p: [u8; 0],
+}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -64,6 +68,18 @@ unsafe extern "C" {
         values: *mut CFTypeRef,
     );
     pub fn CFDictionarySetValue(d: CFMutableDictionaryRef, k: CFTypeRef, v: CFTypeRef);
+    pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    pub fn CFArrayCreate(
+        alloc: CFAllocatorRef,
+        values: *const CFTypeRef,
+        n: CFIndex,
+        cb: *const CFArrayCallBacks,
+    ) -> CFArrayRef;
+    pub fn CFDictionaryCreateMutableCopy(
+        alloc: CFAllocatorRef,
+        cap: CFIndex,
+        d: CFDictionaryRef,
+    ) -> CFMutableDictionaryRef;
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(a: CFArrayRef, i: CFIndex) -> CFTypeRef;
     pub fn CFNumberCreate(alloc: CFAllocatorRef, ty: i32, v: *const c_void) -> CFNumberRef;
@@ -240,6 +256,19 @@ pub fn mutable_dict() -> Owned {
             0,
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
+        )
+    })
+}
+
+/// A new CFArray of `items` (each retained by the array).
+pub fn array_of(items: &[CFTypeRef]) -> Owned {
+    // SAFETY: valid CF objects; standard callbacks.
+    Owned(unsafe {
+        CFArrayCreate(
+            std::ptr::null(),
+            items.as_ptr(),
+            items.len() as CFIndex,
+            &kCFTypeArrayCallBacks,
         )
     })
 }
