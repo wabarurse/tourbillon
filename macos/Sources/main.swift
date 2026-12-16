@@ -10,7 +10,6 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let launcher = LauncherController()
-    let shoulders = ShoulderController()
     lazy var settings = SettingsWindowController()
     var statusItem: StatusItemController?
     var timers: [Timer] = []
@@ -30,9 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotkeys()
 
         launcher.openSettings = { [weak self] tab in self?.showSettings(tab) }
-        launcher.shoulders = shoulders
-        shoulders.onOpen = { [weak self] in self?.openPerf() }
-        shoulders.apply(Core.config()?.perf ?? .defaults)
+        PerfModel.shared.config = Core.config()?.perf ?? .defaults
 
         let si = StatusItemController()
         // Defer so the menu has closed (and focus settled) before the panel opens.
@@ -44,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = si
         settings.model.onApplied = { [weak self] c in
             self?.registerHotkeys()
-            self?.shoulders.apply(c.perf)
+            PerfModel.shared.config = c.perf
         }
 
         // Clipboard history: poll the pasteboard change count.
@@ -110,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSettingsMenu() { showSettings(nil) }
 
-    /// Open the island straight into the Performance panel (readout click).
+    /// Open the island straight into the Performance panel (`perf` command).
     func openPerf() {
         launcher.openPerf()
     }

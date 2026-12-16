@@ -89,7 +89,7 @@ pub struct KeysConfig {
     /// Clipboard history settings of the Tourbillon.app launcher.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
-    /// Performance monitor (island panel and notch readout).
+    /// Performance monitor (the island's Performance panel).
     #[serde(default)]
     pub perf: PerfConfig,
 }
@@ -179,44 +179,16 @@ impl Default for ClipboardConfig {
     }
 }
 
-fn default_left() -> String {
-    "cpu".into()
-}
-
-fn default_right() -> String {
-    "w".into()
-}
-
-/// `[perf]`: the performance panel and the readout beside the notch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `[perf]`: the island's Performance panel. Unknown keys (such as the
+/// removed `shoulders`, `left` and `right`) are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PerfConfig {
-    /// Show a live readout in the island shoulders while it is closed.
-    #[serde(default = "default_true")]
-    pub shoulders: bool,
-    /// Left / right readout: `cpu`, `w` (package watts), `temp` (max °C),
-    /// `gpu`, `ram` or `none`.
-    #[serde(default = "default_left")]
-    pub left: String,
-    #[serde(default = "default_right")]
-    pub right: String,
     /// Single accent colour for hot (≥ 80 °C) or high load (≥ 90 %).
     #[serde(default)]
     pub accent: bool,
     /// Extra rows (off by default): `thermal`, `fan`, `load`, `procs`.
     #[serde(default)]
     pub extras: Vec<String>,
-}
-
-impl Default for PerfConfig {
-    fn default() -> Self {
-        Self {
-            shoulders: true,
-            left: default_left(),
-            right: default_right(),
-            accent: false,
-            extras: Vec::new(),
-        }
-    }
 }
 
 impl Default for KeysConfig {
@@ -498,20 +470,31 @@ mod tests {
     #[test]
     fn perf_section_defaults_and_roundtrip() {
         let cfg = KeysConfig::from_toml("enabled = true\n").unwrap();
-        assert!(cfg.perf.shoulders);
-        assert_eq!(
-            (cfg.perf.left.as_str(), cfg.perf.right.as_str()),
-            ("cpu", "w")
-        );
         assert!(!cfg.perf.accent);
         assert!(cfg.perf.extras.is_empty());
-        let cfg = KeysConfig::from_toml("[perf]\nright = \"temp\"\naccent = true\n").unwrap();
-        assert_eq!(cfg.perf.right, "temp");
-        assert_eq!(cfg.perf.left, "cpu");
+        let cfg = KeysConfig::from_toml("[perf]\naccent = true\n").unwrap();
         assert!(cfg.perf.accent);
         let text = cfg.to_toml().unwrap();
         assert!(text.contains("[perf]"), "{text}");
         assert_eq!(KeysConfig::from_toml(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn legacy_perf_keys_are_ignored() {
+        // Keys of the removed notch readout (`shoulders`, `left`, `right`) still load.
+        let cfg = KeysConfig::from_toml("[perf]\nshoulders = false\n").unwrap();
+        assert_eq!(cfg.perf, PerfConfig::default());
+        let cfg = KeysConfig::from_toml(
+            "[perf]\nshoulders = true\nleft = \"temp\"\nright = \"none\"\naccent = true\nextras = [\"fan\"]\n",
+        )
+        .unwrap();
+        assert!(cfg.perf.accent);
+        assert_eq!(cfg.perf.extras, vec!["fan".to_string()]);
+        let text = cfg.to_toml().unwrap();
+        assert!(
+            !text.contains("shoulders") && !text.contains("left ="),
+            "{text}"
+        );
     }
 
     #[test]

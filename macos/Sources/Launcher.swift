@@ -32,11 +32,6 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     let gear = NSButton()
     let list = ListView()
     let perfView = PerfPanelView()
-    /// Chips beside the notch, drawn on the island itself so they stay put
-    /// while it opens and closes.
-    let islandChips = ShoulderChips()
-    /// The always-on closed readout (set by the app delegate).
-    weak var shoulders: ShoulderController?
     /// Where the Performance panel was opened from: Esc goes back to "/"
     /// from the launcher, otherwise it closes.
     private var perfFromLauncher = false
@@ -119,9 +114,6 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         perfView.onEscape = { [weak self] in self?.perfEscape() }
         perfView.onHeightChange = { [weak self] in self?.fit() }
         content.addSubview(perfView)
-        islandChips.install(in: island)
-        islandChips.left.onClick = { [weak self] in self?.chipClicked() }
-        islandChips.right.onClick = { [weak self] in self?.chipClicked() }
         perfObserver = PerfModel.shared.observe { [weak self] in self?.perfUpdated() }
 
         list.onClick = { [weak self] i in self?.list.selected = i; self?.activate(i) }
@@ -138,14 +130,9 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     }
 
     private var panelShape: Shape3 { Shape3(w: panelWidth, h: contentHeight, r: 18) }
-    /// The closed island: the notch, widened when the readout chips show.
-    private var notchShape: Shape3 {
-        shoulders?.closedShape(for: notch) ?? Shape3(w: notch.rect.width, h: notch.rect.height, r: notch.radius)
-    }
-    /// Launcher width: wide enough that the chips clear the ⚙.
-    private var launcherWidth: CGFloat {
-        max(400, round(notch.rect.width + 2 * 110), notchShape.w + 80)
-    }
+    /// The closed island: the notch itself.
+    private var notchShape: Shape3 { Shape3(w: notch.rect.width, h: notch.rect.height, r: notch.radius) }
+    private var launcherWidth: CGFloat { max(400, round(notch.rect.width + 2 * 110)) }
     private static let perfMaxHeight: CGFloat = 620
 
     private func place(on screen: NSScreen) {
@@ -154,7 +141,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         island.panelWidth = panelWidth
         island.hardwareNotch = notch.hardware
         let pad = IslandView.shadowPad
-        let w = max(launcherWidth, PerfPanelView.width) + 46 + 2 * IslandView.shoulder + 2 * pad
+        let w = max(launcherWidth, PerfPanelView.width) + 46 + 2 * IslandView.fillet + 2 * pad
         let h = max(notch.rect.height + Theme.inputHeight + Theme.maxListHeight + Theme.listPadBottom,
                     notch.rect.height + 4 + Self.perfMaxHeight) + 10 + pad
         let frame = NSRect(x: round(notch.rect.midX - w / 2), y: screen.frame.maxY - h, width: w, height: h)
@@ -187,32 +174,16 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         let perf = mode == .perf
         perfView.isHidden = !perf
         for v in [field, ghost, modeLabel, list] as [NSView] { v.isHidden = perf }
-        updateChips()
-    }
-
-    /// Chips on the open/closing island, at the same place as the closed readout.
-    private func updateChips() {
-        let cfg = PerfModel.shared.config
-        let onNotchScreen = shoulders != nil && notchShape.w > notch.rect.width + 0.5
-        var c = cfg
-        c.shoulders = cfg.shoulders && onNotchScreen
-        islandChips.update(cfg: c, sample: PerfModel.shared.latest, centerX: island.bounds.midX,
-                           notchWidth: notch.rect.width, height: notch.rect.height)
     }
 
     private func perfUpdated() {
         guard isOpen || animWindow.isVisible else { return }
-        updateChips()
         if mode == .perf { perfView.refresh() }
-    }
-
-    private func chipClicked() {
-        if mode != .perf { perfFromLauncher = false; setMode(.perf) }
     }
 
     /// Open (or switch) the island straight into the Performance panel.
     func openPerf() {
-        if isOpen { chipClicked() } else { show(.perf) }
+        if !isOpen { show(.perf) } else if mode != .perf { perfFromLauncher = false; setMode(.perf) }
     }
 
     private func perfEscape() {
@@ -268,8 +239,6 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         animWindow.orderOut(nil)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
-        // The island now covers the closed readout (same shape, same chips).
-        shoulders?.suspend(true)
         // Become the active app with the panel already on this Space, so macOS
         // has no reason to switch Space. Left half-active (key panel, inactive
         // app), the system reactivates the previous app as soon as the panel
@@ -381,7 +350,6 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         guard !isOpen, animWindow.isVisible else { return }
         let c = island.current, n = closeTarget ?? notchShape
         if abs(c.w - n.w) < 0.5 && abs(c.h - n.h) < 0.5 {
-            shoulders?.suspend(false)
             animWindow.orderOut(nil)
             let d = closeDone
             closeDone = nil
@@ -455,7 +423,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         refresh()
     }
 
-    /// ⌥P pauses only while the panel is up; leaving it resumes the readout.
+    /// ⌥P pauses only while the panel is up; leaving it unpauses sampling.
     private func leavePerf() {
         if PerfModel.shared.paused { PerfModel.shared.togglePause() }
         PerfModel.shared.use("panel", false)

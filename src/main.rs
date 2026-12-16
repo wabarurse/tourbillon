@@ -46,7 +46,7 @@ fn main() {
 }
 
 /// CPU used by sampling: `tourbillon probe --cost [secs] [needs]`, needs as
-/// in `tb_perf_start` (0 = the default chips, 15 = everything).
+/// in `tb_perf_start` (0 = the basics, 15 = everything).
 fn cost(secs: u64, needs: u32) -> String {
     let cpu = || {
         // SAFETY: plain getrusage into a zeroed struct.

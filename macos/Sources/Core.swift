@@ -81,12 +81,9 @@ struct ClipboardConfig: Codable, Equatable {
 }
 
 struct PerfConfig: Codable, Equatable {
-    var shoulders: Bool
-    var left: String
-    var right: String
     var accent: Bool
     var extras: [String]
-    static let defaults = PerfConfig(shoulders: true, left: "cpu", right: "w", accent: false, extras: [])
+    static let defaults = PerfConfig(accent: false, extras: [])
 }
 
 struct KeysConfig: Codable, Equatable {

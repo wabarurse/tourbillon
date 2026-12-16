@@ -478,7 +478,6 @@ struct ClipboardTab: View {
 
 struct PerfTab: View {
     @ObservedObject var model: SettingsModel
-    let kinds: [(String, String)] = [("cpu", "CPU %"), ("w", "Package W"), ("temp", "Max °C"), ("gpu", "GPU %"), ("ram", "Memory %"), ("none", "Nothing")]
     let extras: [(String, String, String, String)] = [
         ("thermal", "Thermal pressure", "thermometer.medium", "System thermal pressure level (notify thermalpressurelevel)"),
         ("fan", "Fan RPM", "fan", "AppleSMC keys F0Ac/F1Ac (read-only, no root)"),
@@ -493,22 +492,11 @@ struct PerfTab: View {
     var body: some View {
         Form {
             Section {
-                Toggle(isOn: binding(\.shoulders)) {
-                    HStack { MonoIcon(symbol: "rectangle.topthird.inset.filled"); Text("Show readout beside the notch") }
-                }
-                LabeledContent {
-                    TrailingPicker(options: kinds, selection: Binding(get: { model.config.perf.left }, set: { v in model.update { $0.perf.left = v } }))
-                } label: { HStack { MonoIcon(symbol: "arrow.left.to.line"); Text("Left") } }
-                .disabled(!model.config.perf.shoulders)
-                LabeledContent {
-                    TrailingPicker(options: kinds, selection: Binding(get: { model.config.perf.right }, set: { v in model.update { $0.perf.right = v } }))
-                } label: { HStack { MonoIcon(symbol: "arrow.right.to.line"); Text("Right") } }
-                .disabled(!model.config.perf.shoulders)
                 Toggle(isOn: binding(\.accent)) {
                     HStack { MonoIcon(symbol: "flame"); Text("Accent for hot / high load (≥ 80 °C, ≥ 90 %)") }
                 }
-            } header: { Text("Island shoulders") } footer: {
-                Text("Shown only on a display with a camera notch. Click the readout, or type /perf in the launcher, to open the Performance panel. Samples once a second, only while the readout or the panel can be seen.")
+            } header: { Text("Performance panel") } footer: {
+                Text("Type /perf in the launcher to open the Performance panel. Samples once a second, only while the panel is open.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
