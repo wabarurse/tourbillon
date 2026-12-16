@@ -18,7 +18,8 @@ final class SettingsModel: ObservableObject {
         config = Core.config() ?? KeysConfig(enabled: true, hyper_key: true, hyper_tap_escape: false, hide_if_frontmost: false,
                                              snap: [:], apps: [], aliases: [],
                                              launcher: LauncherConfig(hotkey: "opt+space", clipboard_hotkey: "shift+cmd+v", browser: "", search_url: "https://www.google.com/search?q=%s", launch_at_login: false),
-                                             clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []))
+                                             clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []),
+                                             perf: .defaults)
         refreshStatus()
     }
 
@@ -475,10 +476,147 @@ struct ClipboardTab: View {
     }
 }
 
+struct PerfTab: View {
+    @ObservedObject var model: SettingsModel
+    let kinds: [(String, String)] = [("cpu", "CPU %"), ("w", "Package W"), ("temp", "Max °C"), ("gpu", "GPU %"), ("ram", "Memory %"), ("none", "Nothing")]
+    let extras: [(String, String, String, String)] = [
+        ("thermal", "Thermal pressure", "thermometer.medium", "System thermal pressure level (notify thermalpressurelevel)"),
+        ("fan", "Fan RPM", "fan", "AppleSMC keys F0Ac/F1Ac (read-only, no root)"),
+        ("load", "Load average", "chart.bar", "getloadavg(): 1 / 5 / 15 min"),
+        ("procs", "Top processes (CPU)", "list.number", "libproc task times; root-owned processes are skipped without sudo"),
+    ]
+
+    private func binding(_ k: WritableKeyPath<PerfConfig, Bool>) -> Binding<Bool> {
+        Binding(get: { model.config.perf[keyPath: k] }, set: { v in model.update { $0.perf[keyPath: k] = v } })
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: binding(\.shoulders)) {
+                    HStack { MonoIcon(symbol: "rectangle.topthird.inset.filled"); Text("Show readout beside the notch") }
+                }
+                LabeledContent {
+                    TrailingPicker(options: kinds, selection: Binding(get: { model.config.perf.left }, set: { v in model.update { $0.perf.left = v } }))
+                } label: { HStack { MonoIcon(symbol: "arrow.left.to.line"); Text("Left") } }
+                .disabled(!model.config.perf.shoulders)
+                LabeledContent {
+                    TrailingPicker(options: kinds, selection: Binding(get: { model.config.perf.right }, set: { v in model.update { $0.perf.right = v } }))
+                } label: { HStack { MonoIcon(symbol: "arrow.right.to.line"); Text("Right") } }
+                .disabled(!model.config.perf.shoulders)
+                Toggle(isOn: binding(\.accent)) {
+                    HStack { MonoIcon(symbol: "flame"); Text("Accent for hot / high load (≥ 80 °C, ≥ 90 %)") }
+                }
+            } header: { Text("Island shoulders") } footer: {
+                Text("Shown only on a display with a camera notch. Click the readout, or type /perf in the launcher, to open the Performance panel. Samples once a second, only while the readout or the panel can be seen.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                ForEach(extras, id: \.0) { e in
+                    Toggle(isOn: Binding(get: { model.config.perf.extras.contains(e.0) }, set: { v in
+                        model.update { c in
+                            c.perf.extras.removeAll { $0 == e.0 }
+                            if v { c.perf.extras.append(e.0) }
+                        }
+                    })) { HStack { MonoIcon(symbol: e.2); Text(e.1) } }
+                    .help(e.3)
+                }
+            } header: { Text("Extras (shown under the panel's page)") }
+            Section {
+                LabeledContent {
+                    Button("Install command-line tool") {
+                        cliMessage = "Installing…"
+                        // The PATH check runs a login shell: keep it off the main thread.
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let m = CLITool.install()
+                            DispatchQueue.main.async { cliMessage = m }
+                        }
+                    }
+                    .disabled(cliMessage == "Installing…")
+                } label: {
+                    HStack { MonoIcon(symbol: "terminal"); Text("tourbillon watch in a terminal") }
+                }
+                if let m = cliMessage {
+                    Text(m).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            } header: { Text("Terminal") } footer: {
+                Text("Links the tool bundled in Tourbillon.app into ~/.local/bin (no admin rights needed). Ctrl-C quits it.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+    @State private var cliMessage: String?
+}
+
+/// Installs the bundled `tourbillon` CLI as a symlink in ~/.local/bin.
+enum CLITool {
+    static var bundled: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/tourbillon") }
+
+    /// Returns a message for the user.
+    static func install() -> String {
+        let fm = FileManager.default
+        let src = bundled
+        guard fm.isExecutableFile(atPath: src.path) else {
+            return "This build has no bundled tool (build with scripts/build-app.sh), or use: cargo install --path . --bin tourbillon"
+        }
+        // A translocated (quarantined, run-in-place) app lives at a random
+        // read-only path that disappears: a link to it would break.
+        if src.path.contains("/AppTranslocation/") {
+            return "Tourbillon is running from a temporary (translocated) location. Move Tourbillon.app to /Applications, open it from there, and try again."
+        }
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
+        let dst = dir.appendingPathComponent("tourbillon")
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let attrs = try? fm.attributesOfItem(atPath: dst.path) {
+                guard attrs[.type] as? FileAttributeType == .typeSymbolicLink else {
+                    return "~/.local/bin/tourbillon already exists and is not a link; remove it first."
+                }
+                // Only replace our own link (one into a Tourbillon.app).
+                let old = (try? fm.destinationOfSymbolicLink(atPath: dst.path)) ?? ""
+                guard old.hasSuffix("Tourbillon.app/Contents/Helpers/tourbillon") else {
+                    return "~/.local/bin/tourbillon already links to \(old.isEmpty ? "something else" : old); remove it first."
+                }
+                try fm.removeItem(at: dst)
+            }
+            try fm.createSymbolicLink(at: dst, withDestinationURL: src)
+        } catch {
+            return "Couldn't install: \(error.localizedDescription)"
+        }
+        var msg = "Installed ~/.local/bin/tourbillon → \(src.path). Run: tourbillon watch"
+        if !src.path.hasPrefix("/Applications/") {
+            msg += "\nTourbillon.app isn't in /Applications: if you move or delete it, the link breaks; install again from the new place."
+        }
+        if !onPath(dir.path) {
+            msg += "\n~/.local/bin is not on your PATH. Add this to ~/.zshrc: export PATH=\"$HOME/.local/bin:$PATH\""
+        }
+        return msg
+    }
+
+    /// Whether `dir` is on the PATH of the user's interactive login shell.
+    static func onPath(_ dir: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        p.arguments = ["-ilc", "printf '\\n%s' \"$PATH\""]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return true }
+        let deadline = Date().addingTimeInterval(3)
+        while p.isRunning && Date() < deadline { usleep(20_000) }
+        if p.isRunning { p.terminate(); return true }   // unknown: don't nag
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let path = text.split(separator: "\n").last.map(String.init) ?? ""
+        return path.split(separator: ":").contains { $0 == dir || $0 == "~/.local/bin" }
+    }
+}
+
 /// Monochrome tab switcher (the selected tab is an inverted pill).
 struct TabBar: View {
     @Binding var tab: String
-    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard")]
+    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard"), ("perf", "Performance")]
     var body: some View {
         HStack(spacing: 2) {
             ForEach(tabs, id: \.0) { t in
@@ -511,6 +649,7 @@ struct SettingsView: View {
                 case "apps": AppsTab(model: model)
                 case "snap": SnapTab(model: model)
                 case "clip": ClipboardTab(model: model)
+                case "perf": PerfTab(model: model)
                 default: GeneralTab(model: model)
                 }
             }

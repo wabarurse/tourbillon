@@ -5,11 +5,12 @@
 // TOURBILLON_CONFIG=/path/shortcuts.toml uses another config file.
 // A running instance also listens for the distributed notification
 // "com.wabarurse.tourbillon.command" with object "show:<query>", "clip",
-// "snap", "hide", "settings:<tab>" or "reindex".
+// "snap", "perf", "hide", "settings:<tab>" or "reindex".
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let launcher = LauncherController()
+    let shoulders = ShoulderController()
     lazy var settings = SettingsWindowController()
     var statusItem: StatusItemController?
     var timers: [Timer] = []
@@ -29,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotkeys()
 
         launcher.openSettings = { [weak self] tab in self?.showSettings(tab) }
+        launcher.shoulders = shoulders
+        shoulders.onOpen = { [weak self] in self?.openPerf() }
+        shoulders.apply(Core.config()?.perf ?? .defaults)
 
         let si = StatusItemController()
         // Defer so the menu has closed (and focus settled) before the panel opens.
@@ -38,7 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         si.onClipboard = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.clip) } }
         si.onSettings = { [weak self] in self?.showSettings(nil) }
         statusItem = si
-        settings.model.onApplied = { [weak self] _ in self?.registerHotkeys() }
+        settings.model.onApplied = { [weak self] c in
+            self?.registerHotkeys()
+            self?.shoulders.apply(c.perf)
+        }
 
         // Clipboard history: poll the pasteboard change count.
         timers.append(Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { _ in _ = Core.clipPoll() })
@@ -103,6 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSettingsMenu() { showSettings(nil) }
 
+    /// Open the island straight into the Performance panel (readout click).
+    func openPerf() {
+        launcher.openPerf()
+    }
+
     func showSettings(_ tab: String?) {
         settings.show(tab: tab)
     }
@@ -113,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if launcher.isOpen { launcher.hide { [weak self] in self?.launcher.show(.search, query: q) } } else { launcher.show(.search, query: q) }
         } else if c == "clip" { launcher.isOpen ? launcher.setMode(.clip) : launcher.show(.clip) }
         else if c == "snap" { launcher.isOpen ? launcher.setMode(.snap) : launcher.show(.snap) }
+        else if c == "perf" { openPerf() }
         else if c == "hide" { launcher.hide() }
         else if c.hasPrefix("settings") { showSettings(c.hasPrefix("settings:") ? String(c.dropFirst(9)) : nil) }
         else if c == "reindex" { Core.reindex(force: true) }

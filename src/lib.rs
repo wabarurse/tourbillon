@@ -11,6 +11,7 @@ pub mod hyper;
 pub mod index;
 pub mod launcher;
 pub mod pasteboard;
+pub mod perf;
 pub mod shortcuts;
 pub mod snap;
 pub mod spaces;

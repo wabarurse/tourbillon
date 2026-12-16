@@ -161,7 +161,7 @@ displays without one). Esc clears the text, then closes. One ranked list:
 | anything else | apps, system commands (Sleep, Empty Trash…, ↩ twice for the risky ones) and window commands, ranked by the engine + match quality + usage |
 | always last (first if nothing matched) | **Search the web for “…”** |
 | `?term` | exactly one row: Search the web for “term” |
-| `/` | Clipboard, Snapping, Settings… |
+| `/` | Clipboard, Snapping, Settings…, Performance |
 
 ⌘↩ searches the web for the text, Tab completes the top app name, ↑↓ select, ⌘, opens Settings,
 ⌘⇧V (configurable) opens clipboard history (↩ pastes into the app you were in, ⌘⌫ deletes).
@@ -169,8 +169,9 @@ Snapping commands act on the window that was frontmost before the panel opened.
 
 **Settings** (⚙ in the notch band, ⌘, or `/settings`; double-clicking the app also opens it): General
 (browser, launcher/clipboard hotkeys, Caps Lock as ✦, launch at login), App Shortcuts,
-Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear). Everything is
-stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in two extra
+Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear), Performance
+(notch readout on/off, left/right value, accent, extras). Everything is
+stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in extra
 sections the daemon ignores:
 
 ```toml
@@ -185,6 +186,13 @@ launch_at_login = false
 history = 500               # 0 = unlimited
 skip_concealed = true       # org.nspasteboard.ConcealedType/TransientType
 ignore = ["com.1password.1password", "com.bitwarden.desktop"]
+
+[perf]
+shoulders = true            # live readout beside the notch
+left = "cpu"                # cpu | w (package watts) | temp (max °C) | gpu | ram | none
+right = "w"
+accent = false              # one accent colour for ≥ 80 °C / ≥ 90 % load
+extras = []                 # thermal, fan, load, procs
 ```
 
 Clipboard history and usage counts live in `~/Library/Application Support/Tourbillon/` (images are kept
@@ -200,5 +208,43 @@ Settings… and Quit.
 Testing knobs: `--no-keys` (no tap, no caps remap), `--show[=query]`, `--settings[=tab]`,
 `TOURBILLON_CONFIG=/path/shortcuts.toml`, `TOURBILLON_DATA_DIR=…`, `TOURBILLON_SLOW=8` (slow-motion
 animation), `TOURBILLON_FAKE_NOTCH=1`, `TOURBILLON_REDUCE_MOTION=1`. A running instance also obeys the
-distributed notification `com.wabarurse.tourbillon.command` (`show:<query>`, `clip`, `snap`, `hide`,
+distributed notification `com.wabarurse.tourbillon.command` (`show:<query>`, `clip`, `snap`, `perf`, `hide`,
 `settings:<tab>`, `reindex`).
+
+## Performance monitor
+
+Per-core CPU usage and clock, temperatures, memory (used, compressed, swap, bandwidth), power rails
+(CPU / GPU / ANE / DRAM, package, system) and GPU usage/clock on Apple Silicon — **no sudo**. Sources:
+`host_processor_info` (usage), IOReport “CPU Stats” DVFS residency × the pmgr `voltage-states*` tables
+(clock: shared per cluster, per-core value weighted by that core's own residency), IOReport
+“Energy Model” (watts, per rail and per core), SMC (`Tp*`/`Tm*`/`Tg*` temperatures, `PSTR` system power,
+fans), `host_statistics64` + `vm.swapusage`, IOReport PMP “DCS BW” histograms (bandwidth, ±8 GB/s),
+IOAccelerator “Device Utilization %” and `gpu-core-count`. Anything a machine doesn't expose shows “—”.
+Temperatures are per sensor group: Apple doesn't map die sensors to cores, so per-core °C is an
+approximation and the cluster / overall max are the honest numbers.
+
+**In the app.** A readout sits beside the notch (default: CPU % left, package W right; Settings ›
+Performance picks the values, turns it off, or enables the accent). Click it, or type `/perf` in the
+launcher, for the Performance panel: tabs CPU · GPU · Memory · Power with live numbers, a big number, the
+page's items and an always-on 60 s graph. ←→ page, ↑↓ item, ⏎/⇥ graph metric, hover for exact values,
+⌥P pause, Esc back to “/” (or close), a click outside closes. The readout appears only on a display with
+a camera notch. Sampling runs once a second and only while the readout or the panel can be seen (not
+with the displays asleep, the session switched away, or both chips set to Nothing), and reads only
+what is shown: the default chips (CPU %, package W) cost ≈ 0.7 % of one core; the open panel (clocks,
+bandwidth, temperatures) ≈ 1.5 %. `tourbillon probe --cost [secs] [needs]` measures it.
+
+**In a terminal.** `tourbillon watch` opens a btop-style TUI (cpu graph + cores list, mem, gpu, power,
+optional extra box). Ctrl-C quits; the bottom row is left empty. Unlisted keys: `1`–`5` toggle the boxes,
+↑↓ + ⏎ core detail, `s` sort, `+`/`-` interval (250 ms … 4 s), `a` accent, `p` pause, `?` help.
+
+Tourbillon.app bundles the tool (`Contents/Helpers/tourbillon`); Settings › Performance › *Install
+command-line tool* links it into `~/.local/bin` (no admin rights). Or build it yourself:
+
+```sh
+cargo install --path . --bin tourbillon   # -> ~/.cargo/bin/tourbillon
+tourbillon watch
+tourbillon probe                          # dump this Mac's IOReport channels, DVFS tables, sensors
+```
+
+The command is the `watch` subcommand of `tourbillon` on purpose: a bare `watch` binary would shadow the
+Unix `watch` tool. (`alias tw='tourbillon watch'` if you want it shorter.)

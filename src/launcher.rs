@@ -60,7 +60,7 @@ impl Item {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Row {
     /// What activating the row does: `app:<n>`, `sys:<name>`, `url:<url>`,
-    /// `math:<result>`, `web:<term>`, `cmd:<clip|snap|settings>`, `snap:<action>`.
+    /// `math:<result>`, `web:<term>`, `cmd:<clip|snap|perf|settings>`, `snap:<action>`.
     pub id: String,
     pub kind: &'static str,
     pub title: String,
@@ -450,6 +450,21 @@ const COMMANDS: &[Command] = &[
         key: "settings",
         title: "Settings…",
         aliases: &["preferences", "keys", "shortcuts", "hotkeys", "config"],
+    },
+    Command {
+        key: "perf",
+        title: "Performance",
+        aliases: &[
+            "performance",
+            "cpu",
+            "gpu",
+            "memory",
+            "ram",
+            "power",
+            "monitor",
+            "stats",
+            "temperature",
+        ],
     },
 ];
 
@@ -848,7 +863,12 @@ mod tests {
         let mut l = launcher();
         let cfg = KeysConfig::default();
         let r = l.query("/", &cfg);
-        assert_eq!(titles(&r), vec!["Clipboard", "Snapping", "Settings…"]);
+        assert_eq!(
+            titles(&r),
+            vec!["Clipboard", "Snapping", "Settings…", "Performance"]
+        );
+        assert_eq!(l.query("/perf", &cfg).rows[0].id, "cmd:perf");
+        assert_eq!(titles(&l.query("/cpu", &cfg)), vec!["Performance"]);
         assert_eq!(titles(&l.query("/cl", &cfg)), vec!["Clipboard"]);
         assert_eq!(titles(&l.query("/set", &cfg)), vec!["Settings…"]);
         assert_eq!(l.query("/clip", &cfg).rows[0].id, "cmd:clip");

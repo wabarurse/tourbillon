@@ -80,6 +80,15 @@ struct ClipboardConfig: Codable, Equatable {
     var ignore: [String]
 }
 
+struct PerfConfig: Codable, Equatable {
+    var shoulders: Bool
+    var left: String
+    var right: String
+    var accent: Bool
+    var extras: [String]
+    static let defaults = PerfConfig(shoulders: true, left: "cpu", right: "w", accent: false, extras: [])
+}
+
 struct KeysConfig: Codable, Equatable {
     var enabled: Bool
     var hyper_key: Bool
@@ -90,6 +99,7 @@ struct KeysConfig: Codable, Equatable {
     var aliases: [KeyAlias]
     var launcher: LauncherConfig
     var clipboard: ClipboardConfig
+    var perf: PerfConfig
 }
 
 enum Core {
@@ -167,6 +177,13 @@ enum Core {
     static func setRecording(_ on: Bool) { tb_keys_set_recording(on) }
     @discardableResult
     static func requestAccessibility() -> Bool { tb_request_accessibility() }
+
+    /// needs: 1 temperatures, 2 extras, 4 top processes, 8 clocks + bandwidth.
+    static func perfStart(intervalMs: UInt32 = 1000, needs: UInt32 = 0) { tb_perf_start(intervalMs, needs) }
+    static func perfStop() { tb_perf_stop() }
+    static func perfSeq() -> UInt64 { tb_perf_seq() }
+    static func perfLatest() -> PerfSample? { decode(PerfSample?.self, tb_perf_latest()) ?? nil }
+    static func perfHistory() -> [PerfSample] { decode([PerfSample].self, tb_perf_history()) ?? [] }
 }
 
 /// Gecko modifier bits from Cocoa flags.

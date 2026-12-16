@@ -193,12 +193,7 @@ impl State {
             self.keys_note = None;
             return;
         }
-        match Daemon::start(
-            keys_config,
-            extra,
-            Some(Box::new(fire_hotkey)),
-            false,
-        ) {
+        match Daemon::start(keys_config, extra, Some(Box::new(fire_hotkey)), false) {
             Ok(d) => {
                 self.daemon = Some(d);
                 self.keys_note = None;
@@ -313,6 +308,7 @@ pub extern "C" fn tb_shutdown() {
         s.save_history();
         s.save_usage();
     });
+    tb_perf_stop();
 }
 
 #[unsafe(no_mangle)]
@@ -647,4 +643,51 @@ pub extern "C" fn tb_keys_set_recording(on: bool) {
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_request_accessibility() -> bool {
     window::request_trust()
+}
+
+// ---------------------------------------------------------------- performance
+
+static PERF: std::sync::Mutex<Option<crate::perf::Monitor>> = std::sync::Mutex::new(None);
+
+/// Runs `f` on the monitor. Every Monitor call returns at once (it never
+/// joins its thread), so holding this lock is always brief. A poisoned lock
+/// is recovered rather than disabling perf for the rest of the session.
+fn with_perf<R>(f: impl FnOnce(&mut crate::perf::Monitor) -> R) -> R {
+    let mut g = PERF.lock().unwrap_or_else(|p| p.into_inner());
+    f(g.get_or_insert_with(|| crate::perf::Monitor::new(crate::perf::HISTORY)))
+}
+
+/// Start (or retime) background sampling. `needs`: 1 temperatures,
+/// 2 extras (thermal, fans, load), 4 top processes, 8 clocks + bandwidth.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_start(interval_ms: u32, needs: u32) {
+    with_perf(|m| {
+        m.set_needs(crate::perf::Needs::from_bits(needs));
+        m.start(Duration::from_millis(interval_ms.clamp(250, 10_000) as u64));
+    });
+}
+
+/// Stop sampling.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_stop() {
+    with_perf(|m| m.stop());
+}
+
+/// `seq` of the newest sample (0 = none yet): poll this, fetch JSON only
+/// when it changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_seq() -> u64 {
+    with_perf(|m| m.seq())
+}
+
+/// The latest sample as JSON (`null` before the first one).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_latest() -> *mut c_char {
+    out_json(&with_perf(|m| m.latest()))
+}
+
+/// Every kept sample of this run (oldest first) as a JSON array.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_history() -> *mut c_char {
+    out_json(&with_perf(|m| m.history()))
 }

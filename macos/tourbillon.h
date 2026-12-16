@@ -36,3 +36,12 @@ char *tb_keys_status(void);
 bool tb_keys_running(void);
 void tb_keys_set_recording(bool on);
 bool tb_request_accessibility(void);
+
+// Performance monitor (thread-safe; sampling runs on a background thread).
+// needs: 1 temperatures, 2 extras (thermal, fans, load), 4 top processes,
+// 8 clocks + memory bandwidth.
+void tb_perf_start(uint32_t interval_ms, uint32_t needs);
+void tb_perf_stop(void);
+uint64_t tb_perf_seq(void);
+char *tb_perf_latest(void);
+char *tb_perf_history(void);
