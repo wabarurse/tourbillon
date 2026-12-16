@@ -193,12 +193,7 @@ impl State {
             self.keys_note = None;
             return;
         }
-        match Daemon::start(
-            keys_config,
-            extra,
-            Some(Box::new(fire_hotkey)),
-            false,
-        ) {
+        match Daemon::start(keys_config, extra, Some(Box::new(fire_hotkey)), false) {
             Ok(d) => {
                 self.daemon = Some(d);
                 self.keys_note = None;

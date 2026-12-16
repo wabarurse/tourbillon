@@ -24,6 +24,7 @@ swiftc -O -swift-version 5 \
   -framework AppKit -framework SwiftUI -framework Carbon -framework ApplicationServices \
   -framework CoreGraphics -framework CoreFoundation -framework IOKit -framework QuartzCore \
   -framework ServiceManagement -framework Security \
+  -lIOReport \
   -Xlinker -dead_strip \
   -o "$APP/Contents/MacOS/Tourbillon"
 

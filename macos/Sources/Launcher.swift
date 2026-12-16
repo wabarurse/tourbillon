@@ -20,7 +20,7 @@ final class AnimWindow: NSWindow {
 }
 
 final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
-    enum Mode { case search, clip, snap }
+    enum Mode { case search, clip, snap, perf }
 
     let panel = IslandPanel()
     let animWindow: AnimWindow
@@ -31,6 +31,16 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     let modeLabel = NSTextField(labelWithString: "")
     let gear = NSButton()
     let list = ListView()
+    let perfView = PerfPanelView()
+    /// Chips beside the notch, drawn on the island itself so they stay put
+    /// while it opens and closes.
+    let islandChips = ShoulderChips()
+    /// The always-on closed readout (set by the app delegate).
+    weak var shoulders: ShoulderController?
+    /// Where the Performance panel was opened from: Esc goes back to "/"
+    /// from the launcher, otherwise it closes.
+    private var perfFromLauncher = false
+    private var perfObserver: UUID?
 
     var openSettings: ((String?) -> Void)?
 
@@ -105,6 +115,15 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         gear.toolTip = "Settings (⌘,)"
         content.addSubview(gear)
 
+        perfView.isHidden = true
+        perfView.onEscape = { [weak self] in self?.perfEscape() }
+        perfView.onHeightChange = { [weak self] in self?.fit() }
+        content.addSubview(perfView)
+        islandChips.install(in: island)
+        islandChips.left.onClick = { [weak self] in self?.chipClicked() }
+        islandChips.right.onClick = { [weak self] in self?.chipClicked() }
+        perfObserver = PerfModel.shared.observe { [weak self] in self?.perfUpdated() }
+
         list.onClick = { [weak self] i in self?.list.selected = i; self?.activate(i) }
         list.onHover = { [weak self] i in self?.list.selected = i }
         content.addSubview(list)
@@ -113,21 +132,31 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     // MARK: - geometry
 
     private var contentHeight: CGFloat {
+        if mode == .perf { return notch.rect.height + 4 + perfView.contentHeight }
         let n = list.items.count
         return notch.rect.height + Theme.inputHeight + (n > 0 ? list.visibleHeight + Theme.listPadBottom : 0)
     }
 
     private var panelShape: Shape3 { Shape3(w: panelWidth, h: contentHeight, r: 18) }
-    private var notchShape: Shape3 { Shape3(w: notch.rect.width, h: notch.rect.height, r: notch.radius) }
+    /// The closed island: the notch, widened when the readout chips show.
+    private var notchShape: Shape3 {
+        shoulders?.closedShape(for: notch) ?? Shape3(w: notch.rect.width, h: notch.rect.height, r: notch.radius)
+    }
+    /// Launcher width: wide enough that the chips clear the ⚙.
+    private var launcherWidth: CGFloat {
+        max(400, round(notch.rect.width + 2 * 110), notchShape.w + 80)
+    }
+    private static let perfMaxHeight: CGFloat = 620
 
     private func place(on screen: NSScreen) {
         notch = Notch.of(screen)
-        panelWidth = max(400, round(notch.rect.width + 2 * 110))
+        panelWidth = mode == .perf ? max(PerfPanelView.width, launcherWidth) : launcherWidth
         island.panelWidth = panelWidth
         island.hardwareNotch = notch.hardware
         let pad = IslandView.shadowPad
-        let w = panelWidth + 46 + 2 * IslandView.shoulder + 2 * pad
-        let h = notch.rect.height + Theme.inputHeight + Theme.maxListHeight + Theme.listPadBottom + 10 + pad
+        let w = max(launcherWidth, PerfPanelView.width) + 46 + 2 * IslandView.shoulder + 2 * pad
+        let h = max(notch.rect.height + Theme.inputHeight + Theme.maxListHeight + Theme.listPadBottom,
+                    notch.rect.height + 4 + Self.perfMaxHeight) + 10 + pad
         let frame = NSRect(x: round(notch.rect.midX - w / 2), y: screen.frame.maxY - h, width: w, height: h)
         panel.setFrame(frame, display: false)
         animWindow.setFrame(frame, display: false)
@@ -142,7 +171,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     private func layoutContent() {
         let band = notch.rect.height
         let W = panelWidth
-        content.frame = NSRect(x: (island.current.w - W) / 2, y: 0, width: W, height: band + Theme.inputHeight + Theme.maxListHeight + Theme.listPadBottom)
+        content.frame = NSRect(x: (island.current.w - W) / 2, y: 0, width: W,
+                               height: max(band + Theme.inputHeight + Theme.maxListHeight + Theme.listPadBottom, band + 4 + Self.perfMaxHeight))
         gear.frame = NSRect(x: W - 10 - 24, y: (band - 24) / 2, width: 24, height: 24)
         let rowY = band
         modeLabel.sizeToFit()
@@ -153,6 +183,49 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         field.frame = NSRect(x: fx, y: rowY + (Theme.inputHeight - fh) / 2, width: W - fx - 16, height: fh)
         ghost.frame = field.frame
         list.frame = NSRect(x: 0, y: band + Theme.inputHeight, width: W, height: list.visibleHeight)
+        perfView.frame = NSRect(x: (W - PerfPanelView.width) / 2, y: band, width: PerfPanelView.width, height: perfView.contentHeight)
+        let perf = mode == .perf
+        perfView.isHidden = !perf
+        for v in [field, ghost, modeLabel, list] as [NSView] { v.isHidden = perf }
+        updateChips()
+    }
+
+    /// Chips on the open/closing island, at the same place as the closed readout.
+    private func updateChips() {
+        let cfg = PerfModel.shared.config
+        let onNotchScreen = shoulders != nil && notchShape.w > notch.rect.width + 0.5
+        var c = cfg
+        c.shoulders = cfg.shoulders && onNotchScreen
+        islandChips.update(cfg: c, sample: PerfModel.shared.latest, centerX: island.bounds.midX,
+                           notchWidth: notch.rect.width, height: notch.rect.height)
+    }
+
+    private func perfUpdated() {
+        guard isOpen || animWindow.isVisible else { return }
+        updateChips()
+        if mode == .perf { perfView.refresh() }
+    }
+
+    private func chipClicked() {
+        if mode != .perf { perfFromLauncher = false; setMode(.perf) }
+    }
+
+    /// Open (or switch) the island straight into the Performance panel.
+    func openPerf() {
+        if isOpen { chipClicked() } else { show(.perf) }
+    }
+
+    private func perfEscape() {
+        if perfFromLauncher {
+            setMode(.search)
+            query = "/"
+            field.stringValue = "/"
+            panel.makeFirstResponder(field)
+            if let ed = field.currentEditor() { ed.selectedRange = NSRange(location: 1, length: 0) }
+            refresh()
+        } else {
+            hide()
+        }
     }
 
     // MARK: - show / hide
@@ -182,11 +255,12 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         isOpen = true
         openedAt = Date()
         ready = false
-        place(on: screen)
         mode = m
         query = q
         field.stringValue = q
+        if m == .perf { enterPerf(fromLauncher: false) }
         selectFirst()
+        place(on: screen)
         refresh(fit: false)
 
         // Move the island back into the key panel.
@@ -194,6 +268,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         animWindow.orderOut(nil)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
+        // The island now covers the closed readout (same shape, same chips).
+        shoulders?.suspend(true)
         // Become the active app with the panel already on this Space, so macOS
         // has no reason to switch Space. Left half-active (key panel, inactive
         // app), the system reactivates the previous app as soon as the panel
@@ -201,8 +277,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         // yank the user to another desktop and close the panel.
         if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
         panel.makeKey()
-        panel.makeFirstResponder(field)
-        if let ed = field.currentEditor() {
+        panel.makeFirstResponder(mode == .perf ? perfView : field)
+        if mode != .perf, let ed = field.currentEditor() {
             ed.selectedRange = NSRange(location: (q as NSString).length, length: 0)
         }
         debugSpaces("show")
@@ -236,6 +312,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         seq += 1
         let s = seq
         confirmID = nil
+        leavePerf()
         closeDone = done
         // Hand keyboard focus back immediately: animate in a non-key window.
         animWindow.setFrame(panel.frame, display: false)
@@ -247,7 +324,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         debugSpaces("hide")
         if reduceMotion {
             fadeContent(in: false, duration: 0.08)
-            island.go(notchShape, instant: true)
+            closeTarget = notchShape
+            island.go(closeTarget!, instant: true)
             return
         }
         fadeContent(in: false, duration: 0.12)
@@ -256,7 +334,9 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
             self.island.go(Shape3(w: self.panelWidth + 30, h: self.notchShape.h + 6, r: 15), w: (300, 24), h: (420, 30), r: (420, 30))
             self.after(0.15) { [weak self] in
                 guard let self, self.seq == s else { return }
-                self.island.go(self.notchShape, w: (380, 20), h: (420, 26), r: (420, 26))
+                let t = self.notchShape
+                self.closeTarget = t
+                self.island.go(t, w: (380, 20), h: (420, 26), r: (420, 26))
                 if !self.notch.hardware {
                     NSAnimationContext.runAnimationGroup { $0.duration = 0.25 * SLOW; self.animWindow.animator().alphaValue = 0 }
                 }
@@ -265,6 +345,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     }
 
     private var closeDone: (() -> Void)?
+    /// The shape the closing island springs to (settled() compares against it).
+    private var closeTarget: Shape3?
 
     /// Give activation back explicitly while we still hold it. Otherwise
     /// macOS picks the next app itself, which may only have windows on
@@ -297,8 +379,9 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
 
     private func settled() {
         guard !isOpen, animWindow.isVisible else { return }
-        let c = island.current, n = notchShape
+        let c = island.current, n = closeTarget ?? notchShape
         if abs(c.w - n.w) < 0.5 && abs(c.h - n.h) < 0.5 {
+            shoulders?.suspend(false)
             animWindow.orderOut(nil)
             let d = closeDone
             closeDone = nil
@@ -326,7 +409,13 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
 
     private func fit() {
         guard isOpen, ready else { return }
-        island.goHeight(contentHeight, k: (320, 24), instant: reduceMotion)
+        if abs(island.current.w - panelWidth) > 0.5 || abs(island.panelWidth - panelWidth) > 0.5 {
+            island.panelWidth = panelWidth
+            layoutContent()
+            island.go(panelShape, w: (320, 24), h: (320, 24), instant: reduceMotion)
+        } else {
+            island.goHeight(contentHeight, k: (320, 24), instant: reduceMotion)
+        }
     }
 
     private func after(_ t: Double, _ f: @escaping () -> Void) {
@@ -338,7 +427,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         guard isOpen, Date().timeIntervalSince(openedAt) > 0.3 else {
             if isOpen { DispatchQueue.main.async { [weak self] in
                 guard let self, self.isOpen else { return }
-                self.panel.makeKey(); self.panel.makeFirstResponder(self.field)
+                self.panel.makeKey(); self.panel.makeFirstResponder(self.mode == .perf ? self.perfView : self.field)
             } }
             return
         }
@@ -349,12 +438,34 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     // MARK: - state
 
     func setMode(_ m: Mode) {
+        let wasPerf = mode == .perf
         mode = m
         query = ""
         field.stringValue = ""
         confirmID = nil
+        if m == .perf {
+            enterPerf(fromLauncher: perfFromLauncher)
+            panel.makeFirstResponder(perfView)
+        } else if wasPerf {
+            leavePerf()
+            panel.makeFirstResponder(field)
+        }
+        panelWidth = m == .perf ? max(PerfPanelView.width, launcherWidth) : launcherWidth
         selectFirst()
         refresh()
+    }
+
+    /// ⌥P pauses only while the panel is up; leaving it resumes the readout.
+    private func leavePerf() {
+        if PerfModel.shared.paused { PerfModel.shared.togglePause() }
+        PerfModel.shared.use("panel", false)
+    }
+
+    private func enterPerf(fromLauncher: Bool) {
+        perfFromLauncher = fromLauncher
+        perfView.config = PerfModel.shared.config
+        perfView.reset()
+        PerfModel.shared.use("panel", true)
     }
 
     private func selectFirst() { list.selected = 0; list.scroll = 0 }
@@ -374,6 +485,9 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
             snaps = Core.snaps(query)
             completion = nil
             list.items = snaps.map { ListItem(icon: .snap($0.id), title: $0.title, keys: $0.keys ?? []) }
+        case .perf:
+            completion = nil
+            list.items = []
         }
         if list.selected >= list.items.count { list.selected = max(0, list.items.count - 1) }
         modeLabel.stringValue = mode == .clip ? "clipboard ›" : mode == .snap ? "snapping ›" : ""
@@ -405,7 +519,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         case "math": it.icon = .glyph("=")
         case "web": it.icon = .browser
         case "command":
-            it.icon = .symbol(r.id == "cmd:clip" ? "doc.on.clipboard" : r.id == "cmd:snap" ? "rectangle.split.2x1" : "gearshape")
+            it.icon = .symbol(r.id == "cmd:clip" ? "doc.on.clipboard" : r.id == "cmd:snap" ? "rectangle.split.2x1"
+                              : r.id == "cmd:perf" ? "gauge.with.dots.needle.33percent" : "gearshape")
         case "snap": it.icon = .snap(r.id)
         default: break
         }
@@ -540,6 +655,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
             hide()
             // The previous app got keyboard focus back when the panel hid.
             if AXIsProcessTrusted() { after(0.06) { Core.postPaste() } }
+        case .perf:
+            return
         case .snap:
             guard i < snaps.count else { return }
             let id = snaps[i].id
@@ -553,6 +670,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
             if id.hasPrefix("web:") { let t = String(id.dropFirst(4)); if !t.isEmpty { hide(); webOpen(t) }; return }
             if id == "cmd:clip" { setMode(.clip); return }
             if id == "cmd:snap" { setMode(.snap); return }
+            if id == "cmd:perf" { perfFromLauncher = true; setMode(.perf); return }
             if id == "cmd:settings" { openSettingsFromPanel(nil); return }
             if id.hasPrefix("sys:") && Core.needsConfirmation(id) && confirmID != id {
                 confirmID = id

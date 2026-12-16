@@ -499,7 +499,10 @@ mod tests {
     fn perf_section_defaults_and_roundtrip() {
         let cfg = KeysConfig::from_toml("enabled = true\n").unwrap();
         assert!(cfg.perf.shoulders);
-        assert_eq!((cfg.perf.left.as_str(), cfg.perf.right.as_str()), ("cpu", "w"));
+        assert_eq!(
+            (cfg.perf.left.as_str(), cfg.perf.right.as_str()),
+            ("cpu", "w")
+        );
         assert!(!cfg.perf.accent);
         assert!(cfg.perf.extras.is_empty());
         let cfg = KeysConfig::from_toml("[perf]\nright = \"temp\"\naccent = true\n").unwrap();

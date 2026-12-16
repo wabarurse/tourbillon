@@ -148,7 +148,12 @@ pub unsafe fn string(s: CFTypeRef) -> Option<String> {
     let mut buf = [0 as c_char; 512];
     // SAFETY: buffer length passed matches; NUL-terminated on success.
     unsafe {
-        if CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as CFIndex, kCFStringEncodingUTF8) {
+        if CFStringGetCString(
+            s,
+            buf.as_mut_ptr(),
+            buf.len() as CFIndex,
+            kCFStringEncodingUTF8,
+        ) {
             Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
         } else {
             None
@@ -195,7 +200,9 @@ pub unsafe fn array(a: CFTypeRef) -> Vec<CFTypeRef> {
         return Vec::new();
     }
     let n = unsafe { CFArrayGetCount(a) };
-    (0..n).map(|i| unsafe { CFArrayGetValueAtIndex(a, i) }).collect()
+    (0..n)
+        .map(|i| unsafe { CFArrayGetValueAtIndex(a, i) })
+        .collect()
 }
 
 /// Keys and values of a CFDictionary (borrowed).
@@ -216,7 +223,11 @@ pub unsafe fn dict_entries(d: CFTypeRef) -> Vec<(CFTypeRef, CFTypeRef)> {
 pub fn cfnum_i32(v: i32) -> Owned {
     // SAFETY: pointer to a live i32.
     Owned(unsafe {
-        CFNumberCreate(std::ptr::null(), kCFNumberSInt32Type, &v as *const i32 as *const c_void)
+        CFNumberCreate(
+            std::ptr::null(),
+            kCFNumberSInt32Type,
+            &v as *const i32 as *const c_void,
+        )
     })
 }
 

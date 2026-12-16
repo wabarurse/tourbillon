@@ -173,12 +173,8 @@ impl Scr<'_> {
         }
         let shown: String = s.chars().take(w - x).collect();
         let st = self.style(c);
-        self.buf.set_string(
-            self.area.x + x as u16,
-            self.area.y + y as u16,
-            shown,
-            st,
-        );
+        self.buf
+            .set_string(self.area.x + x as u16, self.area.y + y as u16, shown, st);
         x + n
     }
 
@@ -193,7 +189,17 @@ impl Scr<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn boxed(&mut self, x: usize, y: usize, w: usize, h: usize, title: &str, c: Cls, tc: Cls, num: &str) {
+    fn boxed(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        title: &str,
+        c: Cls,
+        tc: Cls,
+        num: &str,
+    ) {
         if w < 2 || h < 2 {
             return;
         }
@@ -277,7 +283,9 @@ impl App {
             self.quit = true;
             return;
         }
-        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
+        if k.modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        {
             return;
         }
         if self.help {
@@ -299,7 +307,9 @@ impl App {
                 *f = !*f;
             }
             KeyCode::Char('+') | KeyCode::Char('=') => self.iv = self.iv.saturating_sub(1),
-            KeyCode::Char('-') | KeyCode::Char('_') => self.iv = (self.iv + 1).min(INTERVALS.len() - 1),
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.iv = (self.iv + 1).min(INTERVALS.len() - 1)
+            }
             KeyCode::Down | KeyCode::Up => {
                 if n > 0 {
                     self.sel = if k.code == KeyCode::Down {
@@ -313,7 +323,11 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                self.detail = if self.detail.is_none() { self.selected_id() } else { None };
+                self.detail = if self.detail.is_none() {
+                    self.selected_id()
+                } else {
+                    None
+                };
             }
             KeyCode::Char('s') => self.sort = self.sort.next(),
             KeyCode::Char('a') => self.accent = !self.accent,
@@ -356,7 +370,11 @@ impl App {
         .map(|(k, _)| k)
         .collect();
         let cpu_h = if b.cpu {
-            if bottom.is_empty() { rows } else { (rows * 17 / 29).max(8).min(rows) }
+            if bottom.is_empty() {
+                rows
+            } else {
+                (rows * 17 / 29).max(8).min(rows)
+            }
         } else {
             0
         };
@@ -380,7 +398,12 @@ impl App {
         }
         if !b.cpu && bottom.is_empty() {
             let msg = "all boxes hidden · press 1-5 to show one";
-            x.put(w.saturating_sub(msg.chars().count()) / 2, rows / 2, msg, Cls::Mid);
+            x.put(
+                w.saturating_sub(msg.chars().count()) / 2,
+                rows / 2,
+                msg,
+                Cls::Mid,
+            );
         }
         if b.cpu
             && let Some(id) = &self.detail
@@ -414,15 +437,33 @@ impl App {
             .filter_map(|c| c.ghz.map(|g| format!("{} {:.2}", c.id, g)))
             .collect();
         if !clocks.is_empty() {
-            x.put(bx + 13, by + 1, &format!("{} GHz", clocks.join("  ")), Cls::Mid);
+            x.put(
+                bx + 13,
+                by + 1,
+                &format!("{} GHz", clocks.join("  ")),
+                Cls::Mid,
+            );
         }
-        for (k, r) in braille(&self.series(|s| Some(s.cpu)), gw, gh, 1.0, 0.0).iter().enumerate() {
-            x.put(bx + 2, by + 2 + k, r, if k < gh / 3 { Cls::W } else { Cls::Mid });
+        for (k, r) in braille(&self.series(|s| Some(s.cpu)), gw, gh, 1.0, 0.0)
+            .iter()
+            .enumerate()
+        {
+            x.put(
+                bx + 2,
+                by + 2 + k,
+                r,
+                if k < gh / 3 { Cls::W } else { Cls::Mid },
+            );
         }
         let fy = by + h.saturating_sub(2);
         let mut fx = bx + 2;
         if s.temp_max.is_some() {
-            fx = x.put(fx, fy, &format!("max {}°C", deg(s.temp_max)), hc(s.temp_max.is_some_and(hot_t)));
+            fx = x.put(
+                fx,
+                fy,
+                &format!("max {}°C", deg(s.temp_max)),
+                hc(s.temp_max.is_some_and(hot_t)),
+            );
             fx = x.put(fx, fy, &format!("  avg {}°C  ", deg(s.temp_avg)), Cls::Mid);
         }
         if let Some(p) = s.power.cpu {
@@ -431,7 +472,12 @@ impl App {
         if self.boxes.extra
             && let Some(l) = s.extra.load
         {
-            x.put(fx, fy, &format!("load {:.2} {:.2} {:.2}  ", l[0], l[1], l[2]), Cls::Mid);
+            x.put(
+                fx,
+                fy,
+                &format!("load {:.2} {:.2} {:.2}  ", l[0], l[1], l[2]),
+                Cls::Mid,
+            );
         }
 
         // cores list
@@ -454,14 +500,36 @@ impl App {
                 x.fill(lx + 1, y, list_w - 1, Cls::Sel);
             }
             let fastest = s.clusters.get(c.cluster).map(|cl| cl.id.chars().next())
-                == first_kind.and_then(|f| s.clusters.get(f)).map(|cl| cl.id.chars().next());
-            x.put(lx + 2, y, &format!("{:>3}", c.id), base(if fastest { Cls::B } else { Cls::Mid }));
+                == first_kind
+                    .and_then(|f| s.clusters.get(f))
+                    .map(|cl| cl.id.chars().next());
+            x.put(
+                lx + 2,
+                y,
+                &format!("{:>3}", c.id),
+                base(if fastest { Cls::B } else { Cls::Mid }),
+            );
             let hist: Vec<f64> = self.series(|h| h.cores.get(ci).map(|c| c.usage));
             let spark = braille(&hist, 8, 1, 1.0, 0.0);
-            x.put(lx + 6, y, &spark[0], base(if hot_l(c.usage) { Cls::Hot } else { Cls::W }));
-            x.put(lx + 16, y, &format!("{}%", pct(c.usage)), base(hc(hot_l(c.usage))));
+            x.put(
+                lx + 6,
+                y,
+                &spark[0],
+                base(if hot_l(c.usage) { Cls::Hot } else { Cls::W }),
+            );
+            x.put(
+                lx + 16,
+                y,
+                &format!("{}%", pct(c.usage)),
+                base(hc(hot_l(c.usage))),
+            );
             x.put(lx + 22, y, &f2(c.ghz), base(Cls::Mid));
-            x.put(lx + 29, y, &format!("{:>3}°C", deg(c.temp)), base(hc(c.temp.is_some_and(hot_t))));
+            x.put(
+                lx + 29,
+                y,
+                &format!("{:>3}°C", deg(c.temp)),
+                base(hc(c.temp.is_some_and(hot_t))),
+            );
         }
         if h.saturating_sub(2) > order.len() + 1 {
             let y0 = by + order.len() + 2;
@@ -470,7 +538,12 @@ impl App {
                     break;
                 }
                 let g = cl.ghz.map_or(String::new(), |g| format!("{g:.2} GHz"));
-                x.put(lx + 2, y0 + k, &format!("{:<7} {}%  {g}", cl.id, pct(cl.usage)), Cls::Mid);
+                x.put(
+                    lx + 2,
+                    y0 + k,
+                    &format!("{:<7} {}%  {g}", cl.id, pct(cl.usage)),
+                    Cls::Mid,
+                );
             }
         }
     }
@@ -478,16 +551,30 @@ impl App {
     fn draw_mem(&self, x: &mut Scr, bx: usize, by: usize, w: usize, h: usize, s: &Sample) {
         x.boxed(bx, by, w, h, "mem", Cls::Dim, Cls::B, "²");
         let m = &s.mem;
-        let frac = if m.total > 0 { m.used as f64 / m.total as f64 } else { 0.0 };
+        let frac = if m.total > 0 {
+            m.used as f64 / m.total as f64
+        } else {
+            0.0
+        };
         let bw = w.saturating_sub(26).max(6);
         x.put(bx + 2, by + 1, "Used:", Cls::Mid);
         x.put(bx + 8, by + 1, &format!("{:.1} GiB", gib(m.used)), Cls::W);
         if w >= 36 {
             x.put(bx + w - bw - 6, by + 1, &tbar(frac, bw - 2), Cls::W);
         }
-        x.put(bx + w.saturating_sub(6), by + 1, &format!("{}%", pct(frac)), Cls::W);
+        x.put(
+            bx + w.saturating_sub(6),
+            by + 1,
+            &format!("{}%", pct(frac)),
+            Cls::W,
+        );
         x.put(bx + 2, by + 2, "Free:", Cls::Mid);
-        x.put(bx + 8, by + 2, &format!("{:.1} GiB", gib(m.total.saturating_sub(m.used))), Cls::W);
+        x.put(
+            bx + 8,
+            by + 2,
+            &format!("{:.1} GiB", gib(m.total.saturating_sub(m.used))),
+            Cls::W,
+        );
         let mut y = by + 3;
         x.put(bx + 2, y, "Comp:", Cls::Mid);
         x.put(bx + 8, y, &format!("{:.1} GiB", gib(m.compressed)), Cls::W);
@@ -510,7 +597,10 @@ impl App {
             x.put(bx + w - t.len() - 3, y, &t, Cls::Dim);
         }
         let gh = (by + h).saturating_sub(2 + y).max(1);
-        for (k, r) in braille(&bws, w.saturating_sub(4), gh, (peak * 1.1).max(10.0), 0.0).iter().enumerate() {
+        for (k, r) in braille(&bws, w.saturating_sub(4), gh, (peak * 1.1).max(10.0), 0.0)
+            .iter()
+            .enumerate()
+        {
             x.put(bx + 2, y + 1 + k, r, Cls::W);
         }
     }
@@ -526,22 +616,51 @@ impl App {
         let u = g.usage.unwrap_or(0.0);
         x.put(bx + 2, by + 1, if wide { "Usage" } else { "Use" }, Cls::Mid);
         let us = g.usage.map_or(" — ".into(), pct);
-        x.put(bx + if wide { 8 } else { 6 }, by + 1, &format!("{us}%"), hc(hot_l(u)));
+        x.put(
+            bx + if wide { 8 } else { 6 },
+            by + 1,
+            &format!("{us}%"),
+            hc(hot_l(u)),
+        );
         let gs = format!("{:>4}{}", f2(g.ghz), if wide { " GHz" } else { "G" });
         x.put(bx + w - if wide { 12 } else { 9 }, by + 1, &gs, Cls::W);
-        x.put(bx + 2, by + 2, &tbar(u, w.saturating_sub(4)), if hot_l(u) { Cls::Hot } else { Cls::W });
+        x.put(
+            bx + 2,
+            by + 2,
+            &tbar(u, w.saturating_sub(4)),
+            if hot_l(u) { Cls::Hot } else { Cls::W },
+        );
         x.put(bx + 2, by + 3, if wide { "Power" } else { "Pwr" }, Cls::Mid);
-        x.put(bx + if wide { 8 } else { 6 }, by + 3, &format!("{} W", f1(g.watts)), Cls::B);
+        x.put(
+            bx + if wide { 8 } else { 6 },
+            by + 3,
+            &format!("{} W", f1(g.watts)),
+            Cls::B,
+        );
         if wide && let Some(m) = g.ghz_max {
             x.put(bx + w - 12, by + 3, &format!("max {m:.2}G"), Cls::Dim);
         }
         let series = self.series(|s| s.gpu.usage);
-        for (k, r) in braille(&series, w.saturating_sub(4), h.saturating_sub(6).max(1), 1.0, 0.0).iter().enumerate() {
+        for (k, r) in braille(
+            &series,
+            w.saturating_sub(4),
+            h.saturating_sub(6).max(1),
+            1.0,
+            0.0,
+        )
+        .iter()
+        .enumerate()
+        {
             x.put(bx + 2, by + 4 + k, r, Cls::W);
         }
         if wide {
             let secs = (w.saturating_sub(4) * 2) as u64 * INTERVALS[self.iv] / 1000;
-            x.put(bx + 2, by + h - 2, &format!("usage % · last {secs} s"), Cls::Dim);
+            x.put(
+                bx + 2,
+                by + h - 2,
+                &format!("usage % · last {secs} s"),
+                Cls::Dim,
+            );
         }
     }
 
@@ -549,7 +668,8 @@ impl App {
         x.boxed(bx, by, w, h, "power", Cls::Dim, Cls::B, "⁴");
         let p = &s.power;
         let bw = w.saturating_sub(19).max(6);
-        let peak = |f: fn(&Sample) -> Option<f64>, d: f64| self.series(f).into_iter().fold(d, f64::max);
+        let peak =
+            |f: fn(&Sample) -> Option<f64>, d: f64| self.series(f).into_iter().fold(d, f64::max);
         let rails: [(&str, Option<f64>, f64); 4] = [
             ("CPU", p.cpu, peak(|s| s.power.cpu, 40.0)),
             ("GPU", p.gpu, peak(|s| s.power.gpu, 15.0)),
@@ -559,7 +679,12 @@ impl App {
         for (k, (n, v, mx)) in rails.iter().enumerate() {
             x.put(bx + 2, by + 1 + k, &format!("{n:<5}"), Cls::Mid);
             x.put(bx + 7, by + 1 + k, &tbar(v.unwrap_or(0.0) / mx, bw), Cls::W);
-            x.put(bx + w.saturating_sub(9), by + 1 + k, &format!("{:>5} W", f1(*v)), Cls::W);
+            x.put(
+                bx + w.saturating_sub(9),
+                by + 1 + k,
+                &format!("{:>5} W", f1(*v)),
+                Cls::W,
+            );
         }
         let y = by + 1 + rails.len();
         x.put(bx + 2, y, "Package", Cls::Mid);
@@ -571,7 +696,10 @@ impl App {
         }
         let mx = pk.iter().copied().fold(45.0, f64::max);
         let gh = (by + h).saturating_sub(2 + y).max(1);
-        for (k, r) in braille(&pk, w.saturating_sub(4), gh, mx, 0.0).iter().enumerate() {
+        for (k, r) in braille(&pk, w.saturating_sub(4), gh, mx, 0.0)
+            .iter()
+            .enumerate()
+        {
             x.put(bx + 2, y + 1 + k, r, Cls::W);
         }
     }
@@ -594,11 +722,21 @@ impl App {
             line(x, &mut y, "thermal", t.to_lowercase(), hc(t != "Nominal"));
         }
         if !e.fans.is_empty() {
-            let f: Vec<String> = e.fans.iter().map(|v| format!("{}", v.round() as i64)).collect();
+            let f: Vec<String> = e
+                .fans
+                .iter()
+                .map(|v| format!("{}", v.round() as i64))
+                .collect();
             line(x, &mut y, "fans", format!("{} rpm", f.join(" / ")), Cls::W);
         }
         if let Some(l) = e.load {
-            line(x, &mut y, "load", format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2]), Cls::W);
+            line(
+                x,
+                &mut y,
+                "load",
+                format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2]),
+                Cls::W,
+            );
         }
         if y < max.saturating_sub(1) {
             let nw = w.saturating_sub(12);
@@ -608,17 +746,31 @@ impl App {
                 if y >= max {
                     break;
                 }
-                x.put(bx + 2, y, &p.name.chars().take(nw).collect::<String>(), Cls::W);
-                x.put(bx + w.saturating_sub(9), y, &format!("{:>6.1}", p.cpu), Cls::Mid);
+                x.put(
+                    bx + 2,
+                    y,
+                    &p.name.chars().take(nw).collect::<String>(),
+                    Cls::W,
+                );
+                x.put(
+                    bx + w.saturating_sub(9),
+                    y,
+                    &format!("{:>6.1}", p.cpu),
+                    Cls::Mid,
+                );
                 y += 1;
             }
         }
     }
 
     fn draw_detail(&self, x: &mut Scr, s: &Sample, id: &str) {
-        let Some(ci) = s.cores.iter().position(|c| c.id == id) else { return };
+        let Some(ci) = s.cores.iter().position(|c| c.id == id) else {
+            return;
+        };
         let c = &s.cores[ci];
-        let Some(cl) = s.clusters.get(c.cluster) else { return };
+        let Some(cl) = s.clusters.get(c.cluster) else {
+            return;
+        };
         let (sw, sh) = (x.area.width as usize, x.area.height as usize);
         let w = 76.min(sw.saturating_sub(4));
         let h = 22.min(sh.saturating_sub(4));
@@ -628,8 +780,24 @@ impl App {
         let (bx, by) = ((sw - w) / 2, 4.min(sh - h));
         let level = cl.name.split(' ').next().unwrap_or("");
         x.clear(bx, by, w, h);
-        x.boxed(bx, by, w, h, &format!(" core {} · {} · cluster {} ", c.id, level, cl.id), Cls::W, Cls::B, "");
-        let sect = |x: &mut Scr, y: usize, lab: &str, vals: Vec<f64>, max: f64, min: f64, fmt: &dyn Fn(f64) -> String, hot: &dyn Fn(f64) -> bool| {
+        x.boxed(
+            bx,
+            by,
+            w,
+            h,
+            &format!(" core {} · {} · cluster {} ", c.id, level, cl.id),
+            Cls::W,
+            Cls::B,
+            "",
+        );
+        let sect = |x: &mut Scr,
+                    y: usize,
+                    lab: &str,
+                    vals: Vec<f64>,
+                    max: f64,
+                    min: f64,
+                    fmt: &dyn Fn(f64) -> String,
+                    hot: &dyn Fn(f64) -> bool| {
             if vals.is_empty() || y + 5 > by + h - 1 {
                 return;
             }
@@ -638,23 +806,60 @@ impl App {
             let mx = vals.iter().copied().fold(f64::MIN, f64::max);
             x.put(bx + 2, y, lab, Cls::B);
             x.put(bx + 14, y, &format!("now {}", fmt(now)), hc(hot(now)));
-            x.put(bx + 32, y, &format!("min {}  max {}", fmt(mn), fmt(mx)), Cls::Mid);
+            x.put(
+                bx + 32,
+                y,
+                &format!("min {}  max {}", fmt(mn), fmt(mx)),
+                Cls::Mid,
+            );
             for (k, r) in braille(&vals, w - 4, 4, max, min).iter().enumerate() {
                 x.put(bx + 2, y + 1 + k, r, Cls::W);
             }
         };
-        let core = |f: fn(&tourbillon::perf::Core) -> Option<f64>| self.series(|s| s.cores.get(ci).and_then(f));
-        sect(x, by + 1, "usage", core(|c| Some(c.usage)), 1.0, 0.0, &|v| format!("{:>5.1} %", v * 100.0), &hot_l);
+        let core = |f: fn(&tourbillon::perf::Core) -> Option<f64>| {
+            self.series(|s| s.cores.get(ci).and_then(f))
+        };
+        sect(
+            x,
+            by + 1,
+            "usage",
+            core(|c| Some(c.usage)),
+            1.0,
+            0.0,
+            &|v| format!("{:>5.1} %", v * 100.0),
+            &hot_l,
+        );
         let fmax = cl.ghz_max.unwrap_or(5.0);
         let fmin = (cl.ghz_min.unwrap_or(0.0) - 0.2).max(0.0);
-        sect(x, by + 7, "frequency", core(|c| c.ghz), fmax, fmin, &|v| format!("{v:.2} GHz"), &|_| false);
-        sect(x, by + 13, "temperature", core(|c| c.temp), 100.0, 30.0, &|v| format!("{v:.1} °C"), &hot_t);
+        sect(
+            x,
+            by + 7,
+            "frequency",
+            core(|c| c.ghz),
+            fmax,
+            fmin,
+            &|v| format!("{v:.2} GHz"),
+            &|_| false,
+        );
+        sect(
+            x,
+            by + 13,
+            "temperature",
+            core(|c| c.temp),
+            100.0,
+            30.0,
+            &|v| format!("{v:.1} °C"),
+            &hot_t,
+        );
         let shown = self.hist.len().min((w - 4) * 2) as u64 * INTERVALS[self.iv] / 1000;
         let clock = cl.ghz.map_or("—".into(), |g| format!("{g:.2} GHz"));
         x.put(
             bx + 2,
             by + h - 2,
-            &format!("cluster clock is shared: {} {clock} · {shown} s shown", cl.name),
+            &format!(
+                "cluster clock is shared: {} {clock} · {shown} s shown",
+                cl.name
+            ),
             Cls::Dim,
         );
     }
@@ -681,7 +886,12 @@ impl App {
             x.put(bx + 3, by + 2 + i, &format!("{k:<10}"), Cls::B);
             x.put(bx + 14, by + 2 + i, d, Cls::W);
         }
-        x.put(bx + 3, by + 14, "Reads IOReport + SMC + host_processor_info;", Cls::Dim);
+        x.put(
+            bx + 3,
+            by + 14,
+            "Reads IOReport + SMC + host_processor_info;",
+            Cls::Dim,
+        );
         x.put(bx + 3, by + 15, "no sudo needed.", Cls::Dim);
         x.put(bx + 3, by + 17, "press any key", Cls::Mid);
     }
@@ -714,7 +924,11 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
             }
         }
         if app.paused == mon.running() {
-            if app.paused { mon.stop() } else { mon.start(app.interval()) }
+            if app.paused {
+                mon.stop()
+            } else {
+                mon.start(app.interval())
+            }
         }
         if let Some(s) = mon.latest()
             && s.seq != seen
@@ -744,6 +958,38 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     }
     mon.stop();
     Ok(())
+}
+
+/// Render one frame as plain text after a few live samples (`tourbillon
+/// watch --dump [keys]`), for checking the layout without a terminal.
+pub fn dump(keys: &str) -> String {
+    let mut app = App::new();
+    let mut s = tourbillon::perf::Sampler::new();
+    s.want_procs = true;
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(400));
+        app.hist.push(s.sample());
+    }
+    for c in keys.chars() {
+        let code = match c {
+            'v' => KeyCode::Down,
+            '^' => KeyCode::Up,
+            '\n' | 'E' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        };
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let area = Rect::new(0, 0, 100, 30);
+    let mut buf = Buffer::empty(area);
+    app.draw(&mut buf, area);
+    (0..30)
+        .map(|y| {
+            (0..100)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -781,10 +1027,22 @@ mod tests {
         };
         Sample {
             seq: 1,
-            cores: vec![core("S0", 0, 0.1, 50.0), core("S1", 0, 0.9, 40.0), core("P0", 1, 0.5, 60.0)],
+            cores: vec![
+                core("S0", 0, 0.1, 50.0),
+                core("S1", 0, 0.9, 40.0),
+                core("P0", 1, 0.5, 60.0),
+            ],
             clusters: vec![
-                Cluster { id: "S".into(), name: "Super".into(), ..Default::default() },
-                Cluster { id: "P0".into(), name: "Performance 0".into(), ..Default::default() },
+                Cluster {
+                    id: "S".into(),
+                    name: "Super".into(),
+                    ..Default::default()
+                },
+                Cluster {
+                    id: "P0".into(),
+                    name: "Performance 0".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         }
@@ -834,7 +1092,8 @@ mod tests {
         let area = Rect::new(0, 0, 100, 30);
         let mut buf = Buffer::empty(area);
         a.draw(&mut buf, area);
-        let row = |y: u16| -> String { (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect() };
+        let row =
+            |y: u16| -> String { (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect() };
         assert!(row(0).contains("cpu"));
         assert!(row(0).contains("cores"));
         assert_eq!(row(29).trim(), "", "bottom row must stay empty");
@@ -849,31 +1108,4 @@ mod tests {
         let mut buf = Buffer::empty(small);
         a.draw(&mut buf, small);
     }
-}
-
-/// Render one frame as plain text after a few live samples (`tourbillon
-/// watch --dump [keys]`), for checking the layout without a terminal.
-pub fn dump(keys: &str) -> String {
-    let mut app = App::new();
-    let mut s = tourbillon::perf::Sampler::new();
-    s.want_procs = true;
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(400));
-        app.hist.push(s.sample());
-    }
-    for c in keys.chars() {
-        let code = match c {
-            'v' => KeyCode::Down,
-            '^' => KeyCode::Up,
-            '\n' | 'E' => KeyCode::Enter,
-            c => KeyCode::Char(c),
-        };
-        app.key(KeyEvent::new(code, KeyModifiers::NONE));
-    }
-    let area = Rect::new(0, 0, 100, 30);
-    let mut buf = Buffer::empty(area);
-    app.draw(&mut buf, area);
-    (0..30)
-        .map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
-        .collect()
 }

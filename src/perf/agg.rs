@@ -20,10 +20,14 @@ pub fn watts(chans: &[Channel], name: &str, dt: f64) -> Option<f64> {
     if dt <= 0.0 {
         return None;
     }
-    chans.iter().find_map(|c| match (&c.value, c.group.as_str()) {
-        (Value::Simple(v), "Energy Model") if c.name == name => joules(*v, &c.unit).map(|j| j / dt),
-        _ => None,
-    })
+    chans
+        .iter()
+        .find_map(|c| match (&c.value, c.group.as_str()) {
+            (Value::Simple(v), "Energy Model") if c.name == name => {
+                joules(*v, &c.unit).map(|j| j / dt)
+            }
+            _ => None,
+        })
 }
 
 fn is_inactive(state: &str) -> bool {
@@ -111,7 +115,8 @@ pub fn pick_table(tables: &[(String, Vec<u32>)], n: usize, k: usize) -> Option<&
         .filter(|(name, _)| name.ends_with("-sram"))
         .collect();
     let pool = if sram.is_empty() { exact } else { sram };
-    pool.get(k.min(pool.len().saturating_sub(1))).map(|(_, t)| t)
+    pool.get(k.min(pool.len().saturating_sub(1)))
+        .map(|(_, t)| t)
 }
 
 /// The GPU DVFS table: `voltage-states9-sram` / `voltage-states9` (the
@@ -152,7 +157,8 @@ pub fn chunks<T: Clone>(items: &[T], parts: usize) -> Vec<Vec<T>> {
 }
 
 pub fn max_f(v: impl IntoIterator<Item = f64>) -> Option<f64> {
-    v.into_iter().fold(None, |a, x| Some(a.map_or(x, |a: f64| a.max(x))))
+    v.into_iter()
+        .fold(None, |a, x| Some(a.map_or(x, |a: f64| a.max(x))))
 }
 
 pub fn mean(v: &[f64]) -> Option<f64> {
@@ -217,7 +223,11 @@ mod tests {
             2977452, 15329608, 223112, 0, 910751, 978061, 553806, 261357, 375837, 200967, 208169,
             109080, 90998, 286480, 0, 0, 0, 0, 0, 185018, 0, 1538325,
         ];
-        names.iter().zip(res).map(|(n, r)| (n.to_string(), r)).collect()
+        names
+            .iter()
+            .zip(res)
+            .map(|(n, r)| (n.to_string(), r))
+            .collect()
     }
 
     #[test]
@@ -241,7 +251,9 @@ mod tests {
         for i in 1..=15 {
             s.push((format!("P{i}"), if i == 15 { 10 } else { 0 }));
         }
-        let table = [338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1620];
+        let table = [
+            338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1620,
+        ];
         assert_eq!(avg_mhz(&s, &table), Some(1620.0));
         s[1].1 = 10; // P1
         assert_eq!(avg_mhz(&s, &table), Some((338.0 + 1620.0) / 2.0));
@@ -276,7 +288,9 @@ mod tests {
             ("voltage-states5-sram".into(), SUPER_TABLE.to_vec()),
             (
                 "voltage-states9".into(),
-                vec![338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1620],
+                vec![
+                    338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1620,
+                ],
             ),
             ("voltage-states22".into(), junk.clone()),
             ("voltage-states22-sram".into(), m.clone()),

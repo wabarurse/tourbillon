@@ -18,7 +18,11 @@ pub fn group(g: &str, sg: Option<&str>) -> String {
     if let Some((chans, dt)) = sub.sample() {
         let _ = writeln!(o, "dt = {dt:.3} s, {} channels", chans.len());
         for c in chans {
-            let _ = writeln!(o, "{} / {} / {} = {:?} {}", c.group, c.subgroup, c.name, c.value, c.unit);
+            let _ = writeln!(
+                o,
+                "{} / {} / {} = {:?} {}",
+                c.group, c.subgroup, c.name, c.value, c.unit
+            );
         }
     }
     o
@@ -40,10 +44,17 @@ pub fn run() -> String {
         "hw.perflevel1.cpusperl2",
         "hw.memsize",
     ] {
-        let _ = writeln!(o, "{k} = {}", mach::sysctl_string(k).unwrap_or_else(|| "?".into()));
+        let _ = writeln!(
+            o,
+            "{k} = {}",
+            mach::sysctl_string(k).unwrap_or_else(|| "?".into())
+        );
     }
 
-    let _ = writeln!(o, "\n## IOReport channels (group / subgroup: count, units, formats, names)");
+    let _ = writeln!(
+        o,
+        "\n## IOReport channels (group / subgroup: count, units, formats, names)"
+    );
     let mut groups: BTreeMap<(String, String), Vec<ioreport::Channel>> = BTreeMap::new();
     for c in ioreport::all_channels() {
         groups
@@ -62,7 +73,12 @@ pub fn run() -> String {
         } else {
             names.join(", ")
         };
-        let _ = writeln!(o, "{g} / {sg}: {} [{}] {shown}", chans.len(), units.join(","));
+        let _ = writeln!(
+            o,
+            "{g} / {sg}: {} [{}] {shown}",
+            chans.len(),
+            units.join(",")
+        );
     }
 
     let _ = writeln!(o, "\n## 1 s delta of the groups the sampler uses");
@@ -75,7 +91,11 @@ pub fn run() -> String {
             for c in chans {
                 match &c.value {
                     Value::Simple(v) => {
-                        let _ = writeln!(o, "{} / {} / {} = {v} {}", c.group, c.subgroup, c.name, c.unit);
+                        let _ = writeln!(
+                            o,
+                            "{} / {} / {} = {v} {}",
+                            c.group, c.subgroup, c.name, c.unit
+                        );
                     }
                     Value::States(s) => {
                         let nz: Vec<String> = s
@@ -111,8 +131,16 @@ pub fn run() -> String {
     }
     let _ = writeln!(o, "\n## GPU");
     let g = ioreg::gpu_info();
-    let _ = writeln!(o, "cores = {:?}, utilization = {:?}", g.cores, g.utilization);
-    let _ = writeln!(o, "PerformanceStatistics keys: {}", ioreg::gpu_stat_keys().join(", "));
+    let _ = writeln!(
+        o,
+        "cores = {:?}, utilization = {:?}",
+        g.cores, g.utilization
+    );
+    let _ = writeln!(
+        o,
+        "PerformanceStatistics keys: {}",
+        ioreg::gpu_stat_keys().join(", ")
+    );
 
     let _ = writeln!(o, "\n## HID temperature sensors");
     match hid::Hid::open() {
@@ -147,7 +175,10 @@ pub fn run() -> String {
                 }
                 if let Some((ty, b)) = s.read_raw(&k) {
                     let v = smc::decode(&ty, &b);
-                    let line = format!("{k} [{ty}] = {}", v.map_or("?".into(), |v| format!("{v:.2}")));
+                    let line = format!(
+                        "{k} [{ty}] = {}",
+                        v.map_or("?".into(), |v| format!("{v:.2}"))
+                    );
                     if k.starts_with('T') {
                         t.push(line);
                     } else {

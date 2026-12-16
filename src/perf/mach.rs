@@ -8,16 +8,32 @@ pub fn sysctl_string(name: &str) -> Option<String> {
     let mut len: usize = 0;
     // SAFETY: size query then read into a buffer of that size.
     unsafe {
-        if libc::sysctlbyname(c.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 {
+        if libc::sysctlbyname(
+            c.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
             return None;
         }
         let mut buf = vec![0u8; len];
-        if libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) != 0 {
+        if libc::sysctlbyname(
+            c.as_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
             return None;
         }
         buf.truncate(len);
         let text = buf.last() == Some(&0)
-            && buf[..len - 1].iter().all(|b| b.is_ascii_graphic() || *b == b' ');
+            && buf[..len - 1]
+                .iter()
+                .all(|b| b.is_ascii_graphic() || *b == b' ');
         if text {
             return Some(String::from_utf8_lossy(&buf[..len - 1]).into_owned());
         }
@@ -35,7 +51,13 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
     let mut len: usize = 8;
     // SAFETY: buffer of `len` bytes.
     let r = unsafe {
-        libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0)
+        libc::sysctlbyname(
+            c.as_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     if r != 0 {
         return None;
@@ -56,7 +78,14 @@ pub fn cpu_ticks() -> Vec<(u64, u64)> {
     unsafe {
         #[allow(deprecated)]
         let host = libc::mach_host_self();
-        if libc::host_processor_info(host, libc::PROCESSOR_CPU_LOAD_INFO, &mut n, &mut info, &mut cnt) != 0 {
+        if libc::host_processor_info(
+            host,
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut n,
+            &mut info,
+            &mut cnt,
+        ) != 0
+        {
             return Vec::new();
         }
         let s = std::slice::from_raw_parts(info, cnt as usize);
@@ -85,7 +114,11 @@ pub fn usage(prev: &[(u64, u64)], cur: &[(u64, u64)]) -> Vec<f64> {
         .map(|(&(b1, i1), &(b0, i0))| {
             let db = b1.wrapping_sub(b0) as f64;
             let di = i1.wrapping_sub(i0) as f64;
-            if db + di <= 0.0 { 0.0 } else { (db / (db + di)).clamp(0.0, 1.0) }
+            if db + di <= 0.0 {
+                0.0
+            } else {
+                (db / (db + di)).clamp(0.0, 1.0)
+            }
         })
         .collect()
 }
@@ -110,11 +143,18 @@ pub fn vm() -> Option<Vm> {
     // SAFETY: host_statistics64 fills a vm_statistics64 of HOST_VM_INFO64_COUNT ints.
     let st = unsafe {
         let mut st: libc::vm_statistics64 = std::mem::zeroed();
-        let mut cnt = (std::mem::size_of::<libc::vm_statistics64>() / std::mem::size_of::<libc::integer_t>())
+        let mut cnt = (std::mem::size_of::<libc::vm_statistics64>()
+            / std::mem::size_of::<libc::integer_t>())
             as libc::mach_msg_type_number_t;
         #[allow(deprecated)]
         let host = libc::mach_host_self();
-        if libc::host_statistics64(host, libc::HOST_VM_INFO64, &mut st as *mut _ as *mut libc::integer_t, &mut cnt) != 0 {
+        if libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            &mut st as *mut _ as *mut libc::integer_t,
+            &mut cnt,
+        ) != 0
+        {
             return None;
         }
         st
@@ -140,7 +180,14 @@ pub fn swap_used() -> Option<u64> {
     unsafe {
         let mut x: libc::xsw_usage = std::mem::zeroed();
         let mut len = std::mem::size_of::<libc::xsw_usage>();
-        if libc::sysctlbyname(c.as_ptr(), &mut x as *mut _ as *mut c_void, &mut len, std::ptr::null_mut(), 0) != 0 {
+        if libc::sysctlbyname(
+            c.as_ptr(),
+            &mut x as *mut _ as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
             return None;
         }
         Some(x.xsu_used)

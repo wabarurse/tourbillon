@@ -28,11 +28,15 @@ pub fn dvfs_tables() -> Vec<(String, Vec<u32>)> {
         if cf::entry_name(s) != "pmgr" {
             continue;
         }
-        let Some(props) = all_properties(s) else { continue };
+        let Some(props) = all_properties(s) else {
+            continue;
+        };
         // SAFETY: props is a valid dictionary we own.
         for (k, v) in unsafe { cf::dict_entries(props.get()) } {
             // SAFETY: keys/values borrowed from props.
-            let Some(name) = (unsafe { cf::string(k) }) else { continue };
+            let Some(name) = (unsafe { cf::string(k) }) else {
+                continue;
+            };
             if !name.starts_with("voltage-states") {
                 continue;
             }
@@ -108,7 +112,10 @@ pub fn gpu_stat_keys() -> Vec<String> {
             for (k, v) in unsafe { cf::dict_entries(p.get()) } {
                 let name = unsafe { cf::string(k) }.unwrap_or_default();
                 let val = unsafe { cf::number_i64(v) };
-                out.push(format!("{name}={}", val.map_or("?".into(), |v| v.to_string())));
+                out.push(format!(
+                    "{name}={}",
+                    val.map_or("?".into(), |v| v.to_string())
+                ));
             }
         }
     }
@@ -130,7 +137,12 @@ mod tests {
 
     #[test]
     fn dvfs_hz_and_khz() {
-        let hz = blob(&[(600_000_000, 1), (1_000_000_000, 2), (0, 0), (3_228_000_000, 3)]);
+        let hz = blob(&[
+            (600_000_000, 1),
+            (1_000_000_000, 2),
+            (0, 0),
+            (3_228_000_000, 3),
+        ]);
         assert_eq!(decode_dvfs(&hz), vec![600, 1000, 3228]);
         let khz = blob(&[(1_020_000, 1), (4_512_000, 2)]);
         assert_eq!(decode_dvfs(&khz), vec![1020, 4512]);

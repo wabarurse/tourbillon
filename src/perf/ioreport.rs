@@ -97,7 +97,10 @@ unsafe fn read_channel(ch: CFTypeRef) -> Channel {
 unsafe fn channels_of(samples: CFTypeRef) -> Vec<Channel> {
     unsafe {
         let arr = cf::dict_get(samples, "IOReportChannels");
-        cf::array(arr).into_iter().map(|c| read_channel(c)).collect()
+        cf::array(arr)
+            .into_iter()
+            .map(|c| read_channel(c))
+            .collect()
     }
 }
 

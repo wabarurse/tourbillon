@@ -227,7 +227,10 @@ fn build_topology(
 ) -> Vec<ClusterDef> {
     let mut by_cluster: Vec<(char, usize, Vec<usize>)> = Vec::new();
     for &(cpu, cl, kind) in nodes {
-        match by_cluster.iter_mut().find(|(k, c, _)| *k == kind && *c == cl) {
+        match by_cluster
+            .iter_mut()
+            .find(|(k, c, _)| *k == kind && *c == cl)
+        {
             Some(e) => e.2.push(cpu),
             None => by_cluster.push((kind, cl, vec![cpu])),
         }
@@ -259,9 +262,21 @@ fn build_topology(
             let mut cpus = cpus.clone();
             cpus.sort_unstable();
             out.push(ClusterDef {
-                id: if many { format!("{letter}{i}") } else { letter.to_string() },
-                name: if many { format!("{level} {i}") } else { level.clone() },
-                label: if many { format!("{letter}{i}") } else { level.clone() },
+                id: if many {
+                    format!("{letter}{i}")
+                } else {
+                    letter.to_string()
+                },
+                name: if many {
+                    format!("{level} {i}")
+                } else {
+                    level.clone()
+                },
+                label: if many {
+                    format!("{letter}{i}")
+                } else {
+                    level.clone()
+                },
                 kind: *kind,
                 kind_index: i,
                 cpus,
@@ -373,8 +388,10 @@ impl Sampler {
         let mut out = Vec::new();
         for d in &self.defs {
             let prefix = format!("{}CPU", d.kind);
-            let mut mine: Vec<&String> =
-                complexes.iter().filter(|c| c.starts_with(&prefix)).collect();
+            let mut mine: Vec<&String> = complexes
+                .iter()
+                .filter(|c| c.starts_with(&prefix))
+                .collect();
             mine.sort();
             let complex = mine.get(d.kind_index).map(|s| s.to_string());
             let mut cores = vec![None; d.cpus.len()];
@@ -520,7 +537,11 @@ impl Sampler {
                 id: d.id.clone(),
                 name: d.name.clone(),
                 label: d.label.clone(),
-                ghz: if has_table { cl_mhz.map(|m| m / 1000.0).or(fmin) } else { None },
+                ghz: if has_table {
+                    cl_mhz.map(|m| m / 1000.0).or(fmin)
+                } else {
+                    None
+                },
                 ghz_min: fmin,
                 ghz_max: rc.table.last().map(|&m| m as f64 / 1000.0),
                 temp: agg::max_f(my_temps.iter().copied()).or(fallback_t),
@@ -615,7 +636,8 @@ impl Sampler {
                 used: v.used,
                 compressed: v.compressed,
                 swap: v.swap_used,
-                bandwidth: states("DCS BW", "AMCC RD+WR").and_then(|st| agg::histogram_mean_gbs(st)),
+                bandwidth: states("DCS BW", "AMCC RD+WR")
+                    .and_then(|st| agg::histogram_mean_gbs(st)),
             };
         }
 
@@ -805,7 +827,9 @@ impl Monitor {
     /// Start sampling every `interval` (just updates the interval if running).
     pub fn start(&mut self, interval: Duration) {
         {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             s.interval = interval;
             if s.running {
                 return;

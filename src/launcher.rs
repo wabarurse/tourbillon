@@ -447,6 +447,11 @@ const COMMANDS: &[Command] = &[
         aliases: &["window", "windows", "layout", "snapping"],
     },
     Command {
+        key: "settings",
+        title: "Settings…",
+        aliases: &["preferences", "keys", "shortcuts", "hotkeys", "config"],
+    },
+    Command {
         key: "perf",
         title: "Performance",
         aliases: &[
@@ -460,11 +465,6 @@ const COMMANDS: &[Command] = &[
             "stats",
             "temperature",
         ],
-    },
-    Command {
-        key: "settings",
-        title: "Settings…",
-        aliases: &["preferences", "keys", "shortcuts", "hotkeys", "config"],
     },
 ];
 
@@ -865,7 +865,7 @@ mod tests {
         let r = l.query("/", &cfg);
         assert_eq!(
             titles(&r),
-            vec!["Clipboard", "Snapping", "Performance", "Settings…"]
+            vec!["Clipboard", "Snapping", "Settings…", "Performance"]
         );
         assert_eq!(l.query("/perf", &cfg).rows[0].id, "cmd:perf");
         assert_eq!(titles(&l.query("/cpu", &cfg)), vec!["Performance"]);

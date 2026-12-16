@@ -18,7 +18,8 @@ final class SettingsModel: ObservableObject {
         config = Core.config() ?? KeysConfig(enabled: true, hyper_key: true, hyper_tap_escape: false, hide_if_frontmost: false,
                                              snap: [:], apps: [], aliases: [],
                                              launcher: LauncherConfig(hotkey: "opt+space", clipboard_hotkey: "shift+cmd+v", browser: "", search_url: "https://www.google.com/search?q=%s", launch_at_login: false),
-                                             clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []))
+                                             clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []),
+                                             perf: .defaults)
         refreshStatus()
     }
 
@@ -475,10 +476,65 @@ struct ClipboardTab: View {
     }
 }
 
+struct PerfTab: View {
+    @ObservedObject var model: SettingsModel
+    let kinds: [(String, String)] = [("cpu", "CPU %"), ("w", "Package W"), ("temp", "Max °C"), ("gpu", "GPU %"), ("ram", "Memory %"), ("none", "Nothing")]
+    let extras: [(String, String, String, String)] = [
+        ("thermal", "Thermal pressure", "thermometer.medium", "System thermal pressure level (notify thermalpressurelevel)"),
+        ("fan", "Fan RPM", "fan", "AppleSMC keys F0Ac/F1Ac (read-only, no root)"),
+        ("load", "Load average", "chart.bar", "getloadavg(): 1 / 5 / 15 min"),
+        ("procs", "Top processes (CPU)", "list.number", "libproc task times; root-owned processes are skipped without sudo"),
+    ]
+
+    private func binding(_ k: WritableKeyPath<PerfConfig, Bool>) -> Binding<Bool> {
+        Binding(get: { model.config.perf[keyPath: k] }, set: { v in model.update { $0.perf[keyPath: k] = v } })
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: binding(\.shoulders)) {
+                    HStack { MonoIcon(symbol: "rectangle.topthird.inset.filled"); Text("Show readout beside the notch") }
+                }
+                LabeledContent {
+                    TrailingPicker(options: kinds, selection: Binding(get: { model.config.perf.left }, set: { v in model.update { $0.perf.left = v } }))
+                } label: { HStack { MonoIcon(symbol: "arrow.left.to.line"); Text("Left") } }
+                .disabled(!model.config.perf.shoulders)
+                LabeledContent {
+                    TrailingPicker(options: kinds, selection: Binding(get: { model.config.perf.right }, set: { v in model.update { $0.perf.right = v } }))
+                } label: { HStack { MonoIcon(symbol: "arrow.right.to.line"); Text("Right") } }
+                .disabled(!model.config.perf.shoulders)
+                Toggle(isOn: binding(\.accent)) {
+                    HStack { MonoIcon(symbol: "flame"); Text("Accent for hot / high load (≥ 80 °C, ≥ 90 %)") }
+                }
+            } header: { Text("Island shoulders") } footer: {
+                Text("Click the readout, or type /perf in the launcher, to open the Performance panel. Samples once a second, only while the readout or the panel is showing.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                ForEach(extras, id: \.0) { e in
+                    Toggle(isOn: Binding(get: { model.config.perf.extras.contains(e.0) }, set: { v in
+                        model.update { c in
+                            c.perf.extras.removeAll { $0 == e.0 }
+                            if v { c.perf.extras.append(e.0) }
+                        }
+                    })) { HStack { MonoIcon(symbol: e.2); Text(e.1) } }
+                    .help(e.3)
+                }
+            } header: { Text("Extras (shown under the panel's page)") }
+            HStack {
+                Text("In a terminal: tourbillon watch").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Spacer()
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
 /// Monochrome tab switcher (the selected tab is an inverted pill).
 struct TabBar: View {
     @Binding var tab: String
-    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard")]
+    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard"), ("perf", "Performance")]
     var body: some View {
         HStack(spacing: 2) {
             ForEach(tabs, id: \.0) { t in
@@ -511,6 +567,7 @@ struct SettingsView: View {
                 case "apps": AppsTab(model: model)
                 case "snap": SnapTab(model: model)
                 case "clip": ClipboardTab(model: model)
+                case "perf": PerfTab(model: model)
                 default: GeneralTab(model: model)
                 }
             }
