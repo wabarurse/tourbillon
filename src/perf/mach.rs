@@ -145,13 +145,24 @@ fn host() -> libc::mach_port_t {
     *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
 }
 
+/// `HOST_VM_INFO64_REV1_COUNT`: the `vm_statistics64` prefix up to (not
+/// including) `swapped_count`, in `integer_t` units (38). It holds every field
+/// we read and every kernel since macOS 10.9 accepts it.
+///
+/// Don't pass the full struct size: `libc::vm_statistics64` (like
+/// `HOST_VM_INFO64_COUNT` in a newer SDK) follows the newest SDK layout, and an
+/// older kernel logs "count is larger than expected" for every oversized call
+/// (macOS 26 accepts at most 62, libc's struct is 104).
+const HOST_VM_INFO64_REV1_COUNT: libc::mach_msg_type_number_t =
+    (std::mem::offset_of!(libc::vm_statistics64, swapped_count)
+        / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+
 fn vm_stats() -> Option<libc::vm_statistics64> {
-    // SAFETY: host_statistics64 fills a vm_statistics64 of HOST_VM_INFO64_COUNT ints.
+    // SAFETY: the buffer is a whole vm_statistics64 (≥ REV1_COUNT ints); the
+    // kernel writes at most `cnt` ints and the rest stays zeroed.
     unsafe {
         let mut st: libc::vm_statistics64 = std::mem::zeroed();
-        let mut cnt = (std::mem::size_of::<libc::vm_statistics64>()
-            / std::mem::size_of::<libc::integer_t>())
-            as libc::mach_msg_type_number_t;
+        let mut cnt = HOST_VM_INFO64_REV1_COUNT;
         let r = libc::host_statistics64(
             host(),
             libc::HOST_VM_INFO64,
@@ -231,6 +242,66 @@ mod tests {
         // 16 KiB pages: (1000 − 100 + 200 + 300) pages
         assert_eq!(used_bytes(1000, 100, 200, 300, 16384), 1400 * 16384);
         assert_eq!(used_bytes(10, 100, 0, 0, 1), 0);
+    }
+
+    #[test]
+    fn vm_statistics64_layout_matches_sdk() {
+        use std::mem::offset_of;
+        // Byte offsets from <mach/vm_statistics.h> (offsetof in C, arm64/x86_64).
+        assert_eq!(offset_of!(libc::vm_statistics64, wire_count), 12);
+        assert_eq!(offset_of!(libc::vm_statistics64, purgeable_count), 88);
+        assert_eq!(
+            offset_of!(libc::vm_statistics64, compressor_page_count),
+            128
+        );
+        assert_eq!(offset_of!(libc::vm_statistics64, internal_page_count), 140);
+        assert_eq!(HOST_VM_INFO64_REV1_COUNT, 38);
+        // The buffer must hold what we ask the kernel to write.
+        assert!(
+            std::mem::size_of::<libc::vm_statistics64>()
+                >= HOST_VM_INFO64_REV1_COUNT as usize * std::mem::size_of::<libc::integer_t>()
+        );
+    }
+
+    /// Our host_statistics64 read vs `vm_stat` (run with `--ignored`; the
+    /// counts move between the two reads, so allow a few %).
+    #[test]
+    #[ignore]
+    fn vm_stats_match_vm_stat() {
+        let out = std::process::Command::new("vm_stat").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let st = vm_stats().unwrap();
+        let field = |label: &str| -> u64 {
+            let line = text.lines().find(|l| l.starts_with(label)).unwrap();
+            let n = line
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .trim()
+                .trim_end_matches('.');
+            n.parse().unwrap()
+        };
+        let close = |ours: u64, theirs: u64| {
+            let (a, b) = (ours as f64, theirs as f64);
+            (a - b).abs() <= 0.05 * b.max(1000.0)
+        };
+        let pairs = [
+            ("Pages wired down", st.wire_count as u64),
+            (
+                "Pages occupied by compressor",
+                st.compressor_page_count as u64,
+            ),
+            ("Pages purgeable", st.purgeable_count as u64),
+            ("Anonymous pages", st.internal_page_count as u64),
+        ];
+        for (label, ours) in pairs {
+            let theirs = field(label);
+            eprintln!("{label}: ours {ours}, vm_stat {theirs}");
+            assert!(
+                close(ours, theirs),
+                "{label}: ours {ours}, vm_stat {theirs}"
+            );
+        }
     }
 
     #[test]
