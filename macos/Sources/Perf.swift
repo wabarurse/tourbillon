@@ -93,8 +93,10 @@ final class PerfModel {
         guard !paused else { return }
         startedNeeds = needs
         Core.perfStart(intervalMs: 1000, needs: needs)
-        // A (re)started run begins empty; never show the previous run's data.
-        history = Core.perfHistory()
+        // Keep the graph across pause/resume and short stops; drop it only
+        // after a gap longer than the 60 s it shows.
+        if let t = latest?.time, Date().timeIntervalSince1970 - t > 60 { history.removeAll() }
+        if history.isEmpty { history = Core.perfHistory() }
         lastSeq = latest?.seq ?? 0
         timer?.invalidate()
         // Cheap poll of the sample counter; JSON only when it changed.
@@ -110,15 +112,11 @@ final class PerfModel {
         startedNeeds = nil
         timer?.invalidate()
         timer = nil
-        if !paused {
-            history.removeAll()
-            lastSeq = 0
-        }
     }
 
     private func poll() {
         let seq = Core.perfSeq()
-        guard seq != 0, seq != lastSeq, let s = Core.perfLatest() else { return }
+        guard seq != 0, seq != lastSeq, let s = Core.perfLatest(), s.seq != lastSeq else { return }
         lastSeq = s.seq
         history.append(s)
         if history.count > 60 { history.removeFirst(history.count - 60) }

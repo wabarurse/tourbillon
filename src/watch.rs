@@ -3,7 +3,7 @@
 //! Unadvertised keys: 1–5 boxes, ↑↓ core, Enter detail, s sort, +/- interval,
 //! a accent, p pause, ? help, Esc closes overlays.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use ratatui::buffer::Buffer;
@@ -902,10 +902,19 @@ impl App {
 
 /// Set by SIGTERM / SIGHUP / an external SIGINT so the loop can restore the
 /// terminal before exiting (raw mode turns the Ctrl-C key itself into input).
-static SIGNALLED: AtomicBool = AtomicBool::new(false);
+/// The signal number, 0 = none.
+static SIGNALLED: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn on_signal(_: libc::c_int) {
-    SIGNALLED.store(true, Ordering::SeqCst);
+extern "C" fn on_signal(sig: libc::c_int) {
+    SIGNALLED.store(sig, Ordering::SeqCst);
+}
+
+/// The signal that ended the loop, if any (the caller exits 128 + it).
+pub fn signalled() -> Option<i32> {
+    match SIGNALLED.load(Ordering::SeqCst) {
+        0 => None,
+        s => Some(s),
+    }
 }
 
 fn install_signal_handlers() {
@@ -932,6 +941,15 @@ fn needs(app: &App) -> Needs {
     }
 }
 
+/// The next input event within 50 ms, if any.
+fn next_event() -> std::io::Result<Option<Event>> {
+    if event::poll(Duration::from_millis(50))? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     let mut app = App::new();
     let mut mon = Monitor::new(2);
@@ -940,7 +958,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     mon.start(want.0);
     let mut seen = 0;
     let mut dirty = true;
-    while !app.quit && !SIGNALLED.load(Ordering::SeqCst) {
+    while !app.quit && signalled().is_none() {
         let now = (app.interval(), needs(&app));
         if now != want {
             want = now;
@@ -973,15 +991,16 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
             })?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(k) => {
-                    app.key(k);
-                    dirty = true;
-                }
-                Event::Resize(..) => dirty = true,
-                _ => {}
+        match next_event() {
+            Ok(Some(Event::Key(k))) => {
+                app.key(k);
+                dirty = true;
             }
+            Ok(Some(Event::Resize(..))) => dirty = true,
+            Ok(_) => {}
+            // A signal interrupting the wait is not an error: loop and check.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
     mon.stop();

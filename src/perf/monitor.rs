@@ -6,6 +6,7 @@
 //! ever joins the thread while holding a lock, so they return immediately
 //! whatever the thread is doing (creating the sampler, mid-sample…).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -125,10 +126,24 @@ impl Drop for Monitor {
     }
 }
 
+/// Test hook: make the next sample panic.
+#[cfg(test)]
+static PANIC_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wait about a second (or until stopped/restarted) before retrying.
+fn backoff(inner: &Inner, run_id: u64) {
+    let g = inner.lock();
+    if g.running && g.run == run_id {
+        let _ = inner.cv.wait_timeout(g, Duration::from_secs(1));
+    }
+}
+
 fn run(inner: Arc<Inner>) {
     let mut sampler: Option<Sampler> = None;
     let mut primed_run = 0;
     let mut last = Instant::now();
+    // Numbered here so `seq` keeps increasing even if the sampler is recreated.
+    let mut next_seq = 0u64;
     loop {
         // Sleep until running.
         let mut g = inner.lock();
@@ -141,7 +156,19 @@ fn run(inner: Arc<Inner>) {
         let run_id = g.run;
         drop(g);
 
-        let s = sampler.get_or_insert_with(Sampler::new);
+        if sampler.is_none() {
+            // A panic creating the sampler must not kill sampling for good.
+            match catch_unwind(Sampler::new) {
+                Ok(s) => sampler = Some(s),
+                Err(_) => {
+                    log::warn!("perf: creating the sampler panicked; retrying");
+                    backoff(&inner, run_id);
+                    continue;
+                }
+            }
+            primed_run = 0;
+        }
+        let Some(s) = sampler.as_mut() else { continue };
         if primed_run != run_id {
             s.prime();
             primed_run = run_id;
@@ -172,8 +199,22 @@ fn run(inner: Arc<Inner>) {
         s.needs = g.needs;
         drop(g);
 
-        let sample = s.sample();
+        let taken = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if PANIC_NEXT.swap(false, Ordering::SeqCst) {
+                panic!("injected sampler panic");
+            }
+            s.sample()
+        }));
         last = Instant::now();
+        let Ok(mut sample) = taken else {
+            // Start over with a fresh sampler on the next round.
+            log::warn!("perf: sampling panicked; recreating the sampler");
+            sampler = None;
+            continue;
+        };
+        next_seq += 1;
+        sample.seq = next_seq;
         let mut g = inner.lock();
         if g.running && g.run == run_id {
             let seq = sample.seq;
@@ -218,5 +259,40 @@ mod tests {
         assert!(t2.elapsed() < Duration::from_millis(500));
         // A restart starts a fresh history.
         assert!(m.history().len() <= 1);
+    }
+
+    /// A panic inside sample() recreates the sampler; sampling continues.
+    #[test]
+    fn survives_a_panicking_sample() {
+        let mut m = Monitor::new(10);
+        m.start(Duration::from_millis(250));
+        let wait_for = |m: &Monitor, after: u64| {
+            let t = Instant::now();
+            while m.seq() <= after && t.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            m.seq()
+        };
+        let first = wait_for(&m, 0);
+        assert!(first > 0);
+        PANIC_NEXT.store(true, Ordering::SeqCst);
+        // The recreated sampler counts from 1 again, so wait for any new
+        // sample after the panic was consumed.
+        let t = Instant::now();
+        while PANIC_NEXT.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!PANIC_NEXT.load(Ordering::SeqCst), "panic hook not reached");
+        let before = m.latest().map(|s| s.time).unwrap_or(0.0);
+        let t = Instant::now();
+        while m.latest().map(|s| s.time).unwrap_or(0.0) <= before
+            && t.elapsed() < Duration::from_secs(15)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            m.latest().map(|s| s.time).unwrap_or(0.0) > before,
+            "no sample after the panic"
+        );
     }
 }

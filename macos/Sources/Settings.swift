@@ -524,7 +524,15 @@ struct PerfTab: View {
             } header: { Text("Extras (shown under the panel's page)") }
             Section {
                 LabeledContent {
-                    Button("Install command-line tool") { cliMessage = CLITool.install() }
+                    Button("Install command-line tool") {
+                        cliMessage = "Installing…"
+                        // The PATH check runs a login shell: keep it off the main thread.
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let m = CLITool.install()
+                            DispatchQueue.main.async { cliMessage = m }
+                        }
+                    }
+                    .disabled(cliMessage == "Installing…")
                 } label: {
                     HStack { MonoIcon(symbol: "terminal"); Text("tourbillon watch in a terminal") }
                 }
@@ -552,6 +560,11 @@ enum CLITool {
         guard fm.isExecutableFile(atPath: src.path) else {
             return "This build has no bundled tool (build with scripts/build-app.sh), or use: cargo install --path . --bin tourbillon"
         }
+        // A translocated (quarantined, run-in-place) app lives at a random
+        // read-only path that disappears: a link to it would break.
+        if src.path.contains("/AppTranslocation/") {
+            return "Tourbillon is running from a temporary (translocated) location. Move Tourbillon.app to /Applications, open it from there, and try again."
+        }
         let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
         let dst = dir.appendingPathComponent("tourbillon")
         do {
@@ -560,6 +573,11 @@ enum CLITool {
                 guard attrs[.type] as? FileAttributeType == .typeSymbolicLink else {
                     return "~/.local/bin/tourbillon already exists and is not a link; remove it first."
                 }
+                // Only replace our own link (one into a Tourbillon.app).
+                let old = (try? fm.destinationOfSymbolicLink(atPath: dst.path)) ?? ""
+                guard old.hasSuffix("Tourbillon.app/Contents/Helpers/tourbillon") else {
+                    return "~/.local/bin/tourbillon already links to \(old.isEmpty ? "something else" : old); remove it first."
+                }
                 try fm.removeItem(at: dst)
             }
             try fm.createSymbolicLink(at: dst, withDestinationURL: src)
@@ -567,6 +585,9 @@ enum CLITool {
             return "Couldn't install: \(error.localizedDescription)"
         }
         var msg = "Installed ~/.local/bin/tourbillon → \(src.path). Run: tourbillon watch"
+        if !src.path.hasPrefix("/Applications/") {
+            msg += "\nTourbillon.app isn't in /Applications: if you move or delete it, the link breaks; install again from the new place."
+        }
         if !onPath(dir.path) {
             msg += "\n~/.local/bin is not on your PATH. Add this to ~/.zshrc: export PATH=\"$HOME/.local/bin:$PATH\""
         }

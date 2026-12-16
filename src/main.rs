@@ -20,6 +20,10 @@ fn main() {
                 eprintln!("tourbillon watch: {e}");
                 std::process::exit(1);
             }
+            // Terminal already restored; report the signal like a shell would.
+            if let Some(sig) = watch::signalled() {
+                std::process::exit(128 + sig);
+            }
         }
         Some("probe") if args.get(1).map(String::as_str) == Some("--cost") => {
             let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);

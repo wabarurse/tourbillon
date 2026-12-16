@@ -126,64 +126,120 @@ impl Frame<'_> {
 
 static TEMP_KEYS: Mutex<Option<HashMap<char, Vec<String>>>> = Mutex::new(None);
 
-fn key_cache_path() -> Option<PathBuf> {
+const CACHE_MAGIC: &str = "tourbillon-smc-temp-keys v2";
+
+/// What the cache was written for: the header must match exactly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheId {
+    pub model: String,
+    pub os: String,
+}
+
+impl CacheId {
+    fn current() -> CacheId {
+        CacheId {
+            model: mach::sysctl_string("hw.model").unwrap_or_else(|| "mac".into()),
+            os: mach::sysctl_string("kern.osversion").unwrap_or_default(),
+        }
+    }
+}
+
+fn key_cache_path(id: &CacheId) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let model = mach::sysctl_string("hw.model").unwrap_or_else(|| "mac".into());
     Some(
         PathBuf::from(home)
             .join("Library/Caches/com.wabarurse.tourbillon")
-            .join(format!("smc-temp-keys-{model}.txt")),
+            .join(format!("smc-temp-keys-{}.txt", id.model)),
     )
 }
 
-/// Parse the cache file: one "<kind> <key>" per line.
-pub fn parse_key_cache(text: &str) -> HashMap<char, Vec<String>> {
-    let mut map: HashMap<char, Vec<String>> = HashMap::new();
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        if let (Some(k), Some(key)) = (it.next(), it.next())
-            && let Some(c) = k.chars().next()
-            && key.len() == 4
-        {
-            map.entry(c).or_default().push(key.to_string());
-        }
-    }
-    map
-}
-
-fn format_key_cache(map: &HashMap<char, Vec<String>>) -> String {
+/// The cache file: a header line with the model, OS build and key count,
+/// then one "<kind> <key>" per line.
+pub fn format_key_cache(map: &HashMap<char, Vec<String>>, id: &CacheId) -> String {
     let mut kinds: Vec<_> = map.keys().copied().collect();
     kinds.sort_unstable();
-    kinds
-        .iter()
-        .flat_map(|k| map[k].iter().map(move |key| format!("{k} {key}\n")))
-        .collect()
+    let n: usize = map.values().map(Vec::len).sum();
+    let mut out = format!("{CACHE_MAGIC} model={} os={} count={n}\n", id.model, id.os);
+    for k in kinds {
+        for key in &map[&k] {
+            out.push_str(&format!("{k} {key}\n"));
+        }
+    }
+    out
+}
+
+/// Parse a cache file; `None` (so the caller rescans) unless the header
+/// matches `id`, every line is well formed, and the key count matches (a
+/// truncated or half-written file fails here).
+pub fn parse_key_cache(text: &str, id: &CacheId) -> Option<HashMap<char, Vec<String>>> {
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    let want = format!("{CACHE_MAGIC} model={} os={} count=", id.model, id.os);
+    let count: usize = header.strip_prefix(&want)?.parse().ok()?;
+    let mut map: HashMap<char, Vec<String>> = HashMap::new();
+    let mut n = 0;
+    for line in lines {
+        let mut it = line.split(' ');
+        let (Some(k), Some(key), None) = (it.next(), it.next(), it.next()) else {
+            return None;
+        };
+        let mut kc = k.chars();
+        let (Some(c), None) = (kc.next(), kc.next()) else {
+            return None;
+        };
+        if !matches!(c, 'p' | 'm' | 'e' | 'g') || key.len() != 4 || !key.starts_with('T') {
+            return None;
+        }
+        map.entry(c).or_default().push(key.to_string());
+        n += 1;
+    }
+    (n == count && n > 0).then_some(map)
+}
+
+/// The cached key list if it parses and every listed key still answers.
+fn load_key_cache(
+    text: &str,
+    id: &CacheId,
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<HashMap<char, Vec<String>>> {
+    let map = parse_key_cache(text, id)?;
+    map.values().flatten().all(|k| exists(k)).then_some(map)
+}
+
+/// Replace `path` atomically (write a temp file next to it, then rename), so
+/// a crash or a concurrent app / `watch` never leaves a partial file.
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// SMC temperature keys by kind letter ('p', 'm', 'e', 'g'): from memory,
-/// else the on-disk cache (if its first key still answers), else a full key
-/// scan (~0.5 s, once per machine).
+/// else the validated on-disk cache, else a full key scan (once per machine
+/// and OS build).
 fn temp_keys(s: &mut smc::Smc) -> HashMap<char, Vec<String>> {
     if let Ok(g) = TEMP_KEYS.lock()
         && let Some(m) = g.as_ref()
     {
         return m.clone();
     }
-    let path = key_cache_path();
+    let id = CacheId::current();
+    let path = key_cache_path(&id);
     let cached = path
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse_key_cache(&t))
-        .filter(|m| {
-            !m.is_empty()
-                && m.values()
-                    .all(|v| v.first().is_some_and(|k| s.read(k).is_some()))
-        });
+        .and_then(|t| load_key_cache(&t, &id, |k| s.read(k).is_some()));
     let map = cached.unwrap_or_else(|| {
         let m = scan_temp_keys(s);
-        if let Some(p) = &path {
-            let _ = p.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::write(p, format_key_cache(&m));
+        if let Some(p) = &path
+            && !m.is_empty()
+        {
+            let _ = write_atomic(p, &format_key_cache(&m, &id));
         }
         m
     });
@@ -193,6 +249,9 @@ fn temp_keys(s: &mut smc::Smc) -> HashMap<char, Vec<String>> {
     map
 }
 
+/// Every Tp/Tm/Te/Tg key that reads as a number. Values are not judged here
+/// (a sensor idling at an odd value now is still a sensor); `refresh_temps`
+/// filters implausible readings each time.
 fn scan_temp_keys(s: &mut smc::Smc) -> HashMap<char, Vec<String>> {
     let mut map: HashMap<char, Vec<String>> = HashMap::new();
     for i in 0..s.key_count() {
@@ -201,7 +260,7 @@ fn scan_temp_keys(s: &mut smc::Smc) -> HashMap<char, Vec<String>> {
         if b.len() == 4
             && b[0] == b'T'
             && matches!(b[1], b'p' | b'm' | b'e' | b'g')
-            && s.read(&k).is_some_and(|v| v > 5.0 && v < 130.0)
+            && s.read(&k).is_some_and(f64::is_finite)
         {
             map.entry(b[1] as char).or_default().push(k);
         }
@@ -702,15 +761,63 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn key_cache_roundtrip() {
+    fn id() -> CacheId {
+        CacheId {
+            model: "Mac17,9".into(),
+            os: "25G100".into(),
+        }
+    }
+
+    fn sample_map() -> HashMap<char, Vec<String>> {
         let mut m = HashMap::new();
         m.insert('p', vec!["Tp00".to_string(), "Tp04".into()]);
         m.insert('g', vec!["Tg08".to_string()]);
-        let t = format_key_cache(&m);
-        assert_eq!(t, "g Tg08\np Tp00\np Tp04\n");
-        assert_eq!(parse_key_cache(&t), m);
-        assert!(parse_key_cache("junk\np TooLong\n").is_empty());
+        m
+    }
+
+    #[test]
+    fn key_cache_roundtrip() {
+        let t = format_key_cache(&sample_map(), &id());
+        assert_eq!(
+            t,
+            "tourbillon-smc-temp-keys v2 model=Mac17,9 os=25G100 count=3\ng Tg08\np Tp00\np Tp04\n"
+        );
+        assert_eq!(parse_key_cache(&t, &id()), Some(sample_map()));
+        assert_eq!(load_key_cache(&t, &id(), |_| true), Some(sample_map()));
+    }
+
+    #[test]
+    fn bad_key_caches_force_a_rescan() {
+        let good = format_key_cache(&sample_map(), &id());
+        // Truncated after a crash: fewer keys than the header says.
+        let truncated: String = good.lines().take(2).map(|l| format!("{l}\n")).collect();
+        assert_eq!(parse_key_cache(&truncated, &id()), None);
+        // Old v1 format / garbage / empty.
+        assert_eq!(parse_key_cache("p Tp00\n", &id()), None);
+        assert_eq!(parse_key_cache("\u{0}\u{1}garbage", &id()), None);
+        assert_eq!(parse_key_cache("", &id()), None);
+        let junk_line = good.replace("p Tp04", "p Tp04 extra");
+        assert_eq!(parse_key_cache(&junk_line, &id()), None);
+        // Another model or OS build.
+        let other = CacheId {
+            os: "25H1".into(),
+            ..id()
+        };
+        assert_eq!(parse_key_cache(&good, &other), None);
+        // A listed key no longer answers.
+        assert_eq!(load_key_cache(&good, &id(), |k| k != "Tp04"), None);
+    }
+
+    #[test]
+    fn atomic_write_replaces() {
+        let dir = std::env::temp_dir().join(format!("tb-cache-test-{}", std::process::id()));
+        let p = dir.join("keys.txt");
+        write_atomic(&p, "one").unwrap();
+        write_atomic(&p, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "no temp files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Live read on this Mac; prints the sample for eyeballing
