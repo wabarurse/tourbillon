@@ -194,11 +194,19 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         animWindow.orderOut(nil)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
+        // Become the active app with the panel already on this Space, so macOS
+        // has no reason to switch Space. Left half-active (key panel, inactive
+        // app), the system reactivates the previous app as soon as the panel
+        // blips, and with "switch to a Space with open windows" on that can
+        // yank the user to another desktop and close the panel.
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
         panel.makeKey()
         panel.makeFirstResponder(field)
         if let ed = field.currentEditor() {
             ed.selectedRange = NSRange(location: (q as NSString).length, length: 0)
         }
+        debugSpaces("show")
+        after(0.5) { [weak self] in self?.debugSpaces("show+0.5") }
 
         if reduceMotion {
             island.go(panelShape, instant: true)
@@ -220,7 +228,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         }
     }
 
-    func hide(then done: (() -> Void)? = nil) {
+    /// `returnFocus: false` when Tourbillon keeps the focus (opening Settings).
+    func hide(returnFocus: Bool = true, then done: (() -> Void)? = nil) {
         guard isOpen else { done?(); return }
         isOpen = false
         ready = false
@@ -234,6 +243,8 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         animWindow.contentView = island
         animWindow.orderFrontRegardless()
         panel.orderOut(nil)
+        if returnFocus { handFocusBack() }
+        debugSpaces("hide")
         if reduceMotion {
             fadeContent(in: false, duration: 0.08)
             island.go(notchShape, instant: true)
@@ -254,6 +265,35 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     }
 
     private var closeDone: (() -> Void)?
+
+    /// Give activation back explicitly while we still hold it. Otherwise
+    /// macOS picks the next app itself, which may only have windows on
+    /// another Space, and switches the user to that desktop.
+    private func handFocusBack() {
+        guard NSApp.isActive else { return } // the user already went elsewhere
+        let target = Self.hasWindowOnActiveSpace(pid: prevPID)
+            ? NSRunningApplication(processIdentifier: prevPID)
+            // Finder owns the desktop on every Space, so this never switches.
+            : NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+        target?.activate()
+    }
+
+    /// Whether `pid` has a normal on-screen window on the current Space(s).
+    static func hasWindowOnActiveSpace(pid: pid_t) -> Bool {
+        guard pid > 0, pid != getpid(),
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        return list.contains { w in
+            (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0
+        }
+    }
+
+    /// TOURBILLON_DEBUG_SPACES=1: log the panel's Space/key state.
+    private let debugSpacesOn = ProcessInfo.processInfo.environment["TOURBILLON_DEBUG_SPACES"] == "1"
+    private func debugSpaces(_ tag: String) {
+        guard debugSpacesOn else { return }
+        NSLog("tourbillon: [spaces] \(tag) open=\(isOpen) visible=\(panel.isVisible) onActiveSpace=\(panel.isOnActiveSpace) key=\(panel.isKeyWindow) appActive=\(NSApp.isActive) front=\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "-") prev=\(prevPID) screen=\(panel.screen?.frame ?? .zero)")
+    }
 
     private func settled() {
         guard !isOpen, animWindow.isVisible else { return }
@@ -485,7 +525,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     @objc private func gearClicked() { openSettingsFromPanel(nil) }
 
     private func openSettingsFromPanel(_ tab: String?) {
-        hide()
+        hide(returnFocus: false)
         openSettings?(tab)
     }
 
