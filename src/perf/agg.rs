@@ -95,24 +95,22 @@ pub fn histogram_mean_gbs(states: &[(String, i64)]) -> Option<f64> {
 }
 
 /// Pick the DVFS table for a channel with `n` active states: an increasing
-/// table with exactly `n` entries (preferring `-sram`, in key order, the
-/// `k`-th such match for the `k`-th cluster of a kind), else `fallback`.
-pub fn pick_table<'a>(
-    tables: &'a [(String, Vec<u32>)],
-    n: usize,
-    k: usize,
-) -> Option<&'a Vec<u32>> {
+/// table with exactly `n` entries, preferring `-sram` keys, in key order; the
+/// `k`-th cluster of a kind takes the `k`-th match (or the last one).
+pub fn pick_table(tables: &[(String, Vec<u32>)], n: usize, k: usize) -> Option<&Vec<u32>> {
     let plausible = |t: &Vec<u32>| {
         t.len() >= 2 && t.windows(2).all(|w| w[0] <= w[1]) && t.last().is_some_and(|&m| m >= 500)
     };
-    let mut exact: Vec<&(String, Vec<u32>)> = tables
+    let exact: Vec<&(String, Vec<u32>)> = tables
         .iter()
         .filter(|(_, t)| t.len() == n && plausible(t))
         .collect();
-    // -sram first, then key order (already sorted by the caller).
-    exact.sort_by_key(|(name, _)| !name.ends_with("-sram"));
-    let sram: Vec<_> = exact.iter().filter(|(n, _)| n.ends_with("-sram")).collect();
-    let pool: Vec<&&(String, Vec<u32>)> = if sram.is_empty() { exact.iter().collect() } else { sram };
+    let sram: Vec<&(String, Vec<u32>)> = exact
+        .iter()
+        .copied()
+        .filter(|(name, _)| name.ends_with("-sram"))
+        .collect();
+    let pool = if sram.is_empty() { exact } else { sram };
     pool.get(k.min(pool.len().saturating_sub(1))).map(|(_, t)| t)
 }
 

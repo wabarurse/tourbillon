@@ -89,6 +89,9 @@ pub struct KeysConfig {
     /// Clipboard history settings of the Tourbillon.app launcher.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    /// Performance monitor (island panel and notch readout).
+    #[serde(default)]
+    pub perf: PerfConfig,
 }
 
 fn default_launcher_hotkey() -> Shortcut {
@@ -176,6 +179,46 @@ impl Default for ClipboardConfig {
     }
 }
 
+fn default_left() -> String {
+    "cpu".into()
+}
+
+fn default_right() -> String {
+    "w".into()
+}
+
+/// `[perf]`: the performance panel and the readout beside the notch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerfConfig {
+    /// Show a live readout in the island shoulders while it is closed.
+    #[serde(default = "default_true")]
+    pub shoulders: bool,
+    /// Left / right readout: `cpu`, `w` (package watts), `temp` (max °C),
+    /// `gpu`, `ram` or `none`.
+    #[serde(default = "default_left")]
+    pub left: String,
+    #[serde(default = "default_right")]
+    pub right: String,
+    /// Single accent colour for hot (≥ 80 °C) or high load (≥ 90 %).
+    #[serde(default)]
+    pub accent: bool,
+    /// Extra rows (off by default): `thermal`, `fan`, `load`, `procs`.
+    #[serde(default)]
+    pub extras: Vec<String>,
+}
+
+impl Default for PerfConfig {
+    fn default() -> Self {
+        Self {
+            shoulders: true,
+            left: default_left(),
+            right: default_right(),
+            accent: false,
+            extras: Vec::new(),
+        }
+    }
+}
+
 impl Default for KeysConfig {
     fn default() -> Self {
         Self {
@@ -188,6 +231,7 @@ impl Default for KeysConfig {
             aliases: Vec::new(),
             launcher: LauncherConfig::default(),
             clipboard: ClipboardConfig::default(),
+            perf: PerfConfig::default(),
         }
     }
 }
@@ -449,6 +493,22 @@ mod tests {
         let cfg = KeysConfig::from_toml("[clipboard]\nhistory = 100\n").unwrap();
         assert_eq!(cfg.clipboard.history, 100);
         assert_eq!(cfg.clipboard.ignore, default_clipboard_ignore());
+    }
+
+    #[test]
+    fn perf_section_defaults_and_roundtrip() {
+        let cfg = KeysConfig::from_toml("enabled = true\n").unwrap();
+        assert!(cfg.perf.shoulders);
+        assert_eq!((cfg.perf.left.as_str(), cfg.perf.right.as_str()), ("cpu", "w"));
+        assert!(!cfg.perf.accent);
+        assert!(cfg.perf.extras.is_empty());
+        let cfg = KeysConfig::from_toml("[perf]\nright = \"temp\"\naccent = true\n").unwrap();
+        assert_eq!(cfg.perf.right, "temp");
+        assert_eq!(cfg.perf.left, "cpu");
+        assert!(cfg.perf.accent);
+        let text = cfg.to_toml().unwrap();
+        assert!(text.contains("[perf]"), "{text}");
+        assert_eq!(KeysConfig::from_toml(&text).unwrap(), cfg);
     }
 
     #[test]

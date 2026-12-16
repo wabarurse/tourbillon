@@ -648,3 +648,41 @@ pub extern "C" fn tb_keys_set_recording(on: bool) {
 pub extern "C" fn tb_request_accessibility() -> bool {
     window::request_trust()
 }
+
+// ---------------------------------------------------------------- performance
+
+static PERF: std::sync::Mutex<Option<crate::perf::Monitor>> = std::sync::Mutex::new(None);
+
+fn with_perf<R>(f: impl FnOnce(&mut crate::perf::Monitor) -> R) -> Option<R> {
+    let mut g = PERF.lock().ok()?;
+    Some(f(g.get_or_insert_with(|| {
+        crate::perf::Monitor::new(crate::perf::HISTORY)
+    })))
+}
+
+/// Start (or retime) background sampling; `procs` also lists top processes.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_start(interval_ms: u32, procs: bool) {
+    with_perf(|m| {
+        m.set_want_procs(procs);
+        m.start(Duration::from_millis(interval_ms.clamp(250, 10_000) as u64));
+    });
+}
+
+/// Stop sampling (the history is kept).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_stop() {
+    with_perf(|m| m.stop());
+}
+
+/// The latest sample as JSON (`null` before the first one).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_latest() -> *mut c_char {
+    out_json(&with_perf(|m| m.latest()).flatten())
+}
+
+/// Every kept sample (oldest first) as a JSON array.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_perf_history() -> *mut c_char {
+    out_json(&with_perf(|m| m.history()).unwrap_or_default())
+}

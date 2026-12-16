@@ -8,7 +8,9 @@ use super::cf;
 /// normalised to MHz. Zero-frequency entries are dropped.
 pub fn decode_dvfs(b: &[u8]) -> Vec<u32> {
     let raw: Vec<u32> = b
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .filter(|&f| f > 0)
         .collect();
@@ -40,7 +42,7 @@ pub fn dvfs_tables() -> Vec<(String, Vec<u32>)> {
         }
     }
     cf::release_all(&svcs);
-    out.sort_by(|a, b| natural(&a.0).cmp(&natural(&b.0)));
+    out.sort_by_key(|a| natural(&a.0));
     out
 }
 
