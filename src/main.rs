@@ -1,35 +1,16 @@
-use dotenvy::dotenv;
-
-use crate::engine::Engine;
-use crate::{
-    app::{Actions, App},
-    system::SystemAction,
-};
-
-pub mod app;
-pub(crate) mod discovery;
-pub mod engine;
-pub mod error;
-pub mod index;
-pub mod pasteboard;
-pub mod system;
+//! `tourbillon` CLI: `tourbillon watch` opens the performance TUI.
+use tourbillon::perf;
 
 fn main() {
-    dotenv().ok();
-    env_logger::init();
-
-    let apps = App::index_system_apps();
-    dbg!(apps.len());
-    let system_actions = SystemAction::index();
-    dbg!(system_actions.len());
-
-    let actions = apps
-        .iter()
-        .map(|x| x as &dyn Actions)
-        .chain(system_actions.iter().map(|x| x as &dyn Actions))
-        .collect();
-
-    let mut engine = Engine::new(actions);
-
-    engine.query_actions("s").len();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("probe") if args.len() > 1 => {
+            print!("{}", perf::probe::group(&args[1], args.get(2).map(String::as_str)))
+        }
+        Some("probe") => print!("{}", perf::probe::run()),
+        _ => {
+            eprintln!("usage: tourbillon watch");
+            std::process::exit(2);
+        }
+    }
 }
