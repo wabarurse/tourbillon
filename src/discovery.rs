@@ -1,206 +1,125 @@
-//! macOS application discovery using Launch Services.
+//! macOS application discovery: the Applications folder as Finder shows it.
 //!
-//! This module uses the undocumented `LSCopyAllApplicationURLs` API to enumerate
-//! all registered applications on the system. This private API has been stable
-//! since macOS 10.5 and is widely used by launcher applications (Alfred, Raycast, etc.).
+//! Finder's "Applications" merges `/Applications` with `/System/Applications`
+//! (Apple's built-in apps such as Calculator, Notes and System Settings). We
+//! scan exactly those two roots, descending into plain subfolders such as
+//! `Utilities` but never into an `.app` bundle.
 //!
-//! Since the symbol is not exported in Apple's `.tbd` stub files (which only list
-//! documented APIs), we load it at runtime via `dlsym` from the LaunchServices
-//! framework. If loading fails, we fall back to the cross-platform directory
-//! scanning approach.
-//!
-//! This has been copied over from <https://github.com/MystikoLab/rustcast/blob/master/src/platform/macos/discovery.rs>
+//! The Launch Services registry (`LSCopyAllApplicationURLs`) is deliberately
+//! not used: it lists every bundle macOS has ever seen, including updater
+//! copies in `~/Library/Application Support`, Xcode build products, stale DMG
+//! mounts, `.bak` copies and `/private/tmp` copies, which showed up in the
+//! launcher as duplicates. `~/Applications` is excluded too.
 
-use core::{
-    ffi::{CStr, c_void},
-    mem,
-    ptr::{self, NonNull},
-};
 use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    sync::LazyLock,
+    collections::HashSet,
+    fs,
+    path::{Component, Path, PathBuf},
 };
 
 use log::{error, info};
-use objc2_core_foundation::{CFArray, CFRetained, CFURL};
 use objc2_foundation::{NSBundle, NSDictionary, NSNumber, NSString, NSURL, ns_string};
 
 use crate::app::App;
 
-/// Function signature for `LSCopyAllApplicationURLs`.
-///
-/// This undocumented Launch Services function retrieves URLs for all applications
-/// registered with the system. It follows Core Foundation's "Copy Rule" - the
-/// caller owns the returned `CFArray` and is responsible for releasing it.
-///
-/// # Parameters
-/// - `out`: Pointer to receive the `CFArray<CFURL>` of application URLs
-///
-/// # Returns
-/// - `0` (`noErr`) on success
-/// - Non-zero `OSStatus` error code on failure
-type LSCopyAllApplicationURLsFn = unsafe extern "C" fn(out: *mut *const CFArray<CFURL>) -> i32;
+/// The folders that make up Finder's "Applications", in priority order: when
+/// two bundles share a bundle id, the one found under the earlier root wins.
+const APP_ROOTS: [&str; 2] = ["/Applications", "/System/Applications"];
 
-/// Path to the LaunchServices framework binary within CoreServices.
-const LAUNCHSERVICES_PATH: &CStr =
-    c"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices";
-
-/// Logs the last `dlerror` message with a prefix.
-///
-/// # Safety
-///
-/// Must be called immediately after a failed `dlopen`/`dlsym` call,
-/// before any other dl* functions are invoked.
-unsafe fn log_dlerror(prefix: &str) {
-    let error = unsafe { libc::dlerror() };
-    let message = if error.is_null() {
-        "unknown error".into()
-    } else {
-        unsafe { CStr::from_ptr(error) }.to_string_lossy()
-    };
-
-    error!("{prefix}: {message}");
-}
-
-/// Dynamically loads `LSCopyAllApplicationURLs` from the LaunchServices framework.
-///
-/// This function is called once and cached via `LazyLock`. We use dynamic loading
-/// because the symbol is undocumented and not present in Apple's `.tbd` stub files,
-/// which prevents static linking on modern macOS.
-///
-/// The library handle is intentionally kept open for the process lifetime since
-/// we cache the function pointer.
-///
-/// # Returns
-///
-/// The function pointer if successfully loaded, `None` otherwise.
-fn load_symbol() -> Option<LSCopyAllApplicationURLsFn> {
-    // SAFETY: We pass a valid null-terminated path string to dlopen.
-    // RTLD_NOW resolves symbols immediately; RTLD_LOCAL keeps them private.
-    let lib = unsafe {
-        libc::dlopen(
-            LAUNCHSERVICES_PATH.as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_LOCAL,
-        )
-    };
-
-    let Some(lib) = NonNull::new(lib) else {
-        // SAFETY: dlopen has returned a null pointer, indicating failure.
-        unsafe { log_dlerror("failed to load LaunchServices framework") };
-        return None;
-    };
-
-    // Clear any prior error before checking dlsym result.
-    unsafe { libc::dlerror() };
-
-    // SAFETY: We pass a valid library handle and null-terminated symbol name.
-    let sym = unsafe { libc::dlsym(lib.as_ptr(), c"_LSCopyAllApplicationURLs".as_ptr()) };
-    let Some(sym) = NonNull::new(sym) else {
-        // SAFETY: dlsym has returned a null pointer, indicating failure.
-        unsafe { log_dlerror("failed to find symbol `LSCopyAllApplicationURLs`") };
-
-        // SAFETY: lib is a valid handle from successful dlopen.
-        unsafe { libc::dlclose(lib.as_ptr()) };
-        return None;
-    };
-
-    // SAFETY: We've verified the symbol exists. The function signature matches
-    // the known (though undocumented) API based on reverse engineering and
-    // widespread usage in other applications.
-    Some(unsafe { mem::transmute::<*mut c_void, LSCopyAllApplicationURLsFn>(sym.as_ptr()) })
-}
-
-/// Retrieves URLs for all applications registered with Launch Services.
-///
-/// Uses the cached function pointer from [`load_symbol`] to call the
-/// undocumented `LSCopyAllApplicationURLs` API.
-///
-/// # Returns
-///
-/// `Some(CFRetained<CFArray<CFURL>>)` containing application URLs on success,
-/// `None` if the symbol couldn't be loaded or the API call failed.
-fn registered_app_urls() -> Option<CFRetained<CFArray<CFURL>>> {
-    static SYM: LazyLock<Option<LSCopyAllApplicationURLsFn>> = LazyLock::new(load_symbol);
-
-    let sym = (*SYM)?;
-    let mut urls_ptr = ptr::null();
-
-    // SAFETY: We've verified `sym` is a valid function pointer. We pass a valid
-    // mutable pointer to receive the output. The function follows the "Copy Rule"
-    // so we take ownership of the returned CFArray.
-    let err = unsafe { sym(&mut urls_ptr) };
-
-    if err != 0 {
-        error!("LSCopyAllApplicationURLs failed with error code: {err}");
-        return None;
-    }
-
-    let Some(url_ptr) = NonNull::new(urls_ptr.cast_mut()) else {
-        error!("LSCopyAllApplicationURLs returned null on success");
-        return None;
-    };
-
-    // SAFETY: LSCopyAllApplicationURLs returns a +1 retained CFArray on success.
-    // We transfer ownership to CFRetained which will call CFRelease when dropped.
-    Some(unsafe { CFRetained::from_raw(url_ptr) })
-}
-
-/// Directories that contain user-facing applications.
-/// Apps in these directories are included by default (after LSUIElement check).
-static USER_APP_DIRECTORIES: LazyLock<&'static [&'static Path]> = LazyLock::new(|| {
-    // These strings live for the lifetime of the program, so are safe to leak.
-    let items = [
-        Path::new("/Applications/"),
-        Path::new("/System/Applications/"),
-    ];
-
-    let Some(home) = env::var_os("HOME") else {
-        return Box::leak(Box::new(items));
-    };
-
-    let home_apps = Path::new(&home).join("Applications/");
-    let home_apps = PathBuf::leak(home_apps);
-
-    Box::leak(Box::new([items[0], items[1], home_apps]))
-});
+/// How many plain folders deep we look below a root (`/Applications/Utilities`
+/// is depth 1). Bounds the walk; real installs never nest deeper.
+const MAX_FOLDER_DEPTH: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AppBundleMetadata {
+    bundle_identifier: Option<String>,
     bundle_display_name: Option<String>,
     bundle_name: Option<String>,
-    application_category: Option<String>,
     background_only: bool,
 }
 
-fn is_in_user_app_directory_with<'a>(
-    path: &Path,
-    directories: impl IntoIterator<Item = &'a Path>,
-) -> bool {
-    directories
-        .into_iter()
-        .any(|directory| path.starts_with(directory))
+/// Whether `name` is an application bundle name (`Foo.app`, not
+/// `Foo.app.bak` or a hidden `.Foo.app`).
+fn is_app_name(name: &str) -> bool {
+    !name.starts_with('.') && name.len() > ".app".len() && name.ends_with(".app")
 }
 
-fn should_include_app(path: &Path, metadata: &AppBundleMetadata) -> bool {
-    should_include_app_with(path, metadata, USER_APP_DIRECTORIES.iter().copied())
+/// Whether `path` is an app that belongs in the launcher: an `*.app` directly
+/// under one of `roots` or under plain (non-bundle, non-hidden) subfolders of
+/// it, at most [`MAX_FOLDER_DEPTH`] folders deep.
+fn is_in_applications_folder<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path>) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_app_name(name) || is_helper_location(path) {
+        return false;
+    }
+    roots.into_iter().any(|root| {
+        let Ok(rest) = path.strip_prefix(root) else {
+            return false;
+        };
+        let comps: Vec<_> = rest.components().collect();
+        let folders = &comps[..comps.len().saturating_sub(1)];
+        folders.len() <= MAX_FOLDER_DEPTH
+            && folders.iter().all(|c| match c {
+                Component::Normal(n) => {
+                    let n = n.to_string_lossy();
+                    !n.starts_with('.') && !n.ends_with(".app")
+                }
+                _ => false,
+            })
+    })
 }
 
-fn should_include_app_with<'a>(
-    path: &Path,
-    metadata: &AppBundleMetadata,
-    directories: impl IntoIterator<Item = &'a Path>,
-) -> bool {
-    if is_nested_inside_another_app(path) || is_helper_location(path) || metadata.background_only {
-        return false;
+/// Collects `*.app` paths under `dir` (sorted by name for a stable order),
+/// descending into plain subfolders. Symlinked apps (`/Applications/Safari.app`
+/// points into a cryptex) are kept; symlinked folders are not followed.
+fn scan_folder(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = match fs::read_dir(dir) {
+        Ok(entries) => entries.filter_map(Result::ok).collect(),
+        Err(err) => {
+            error!("could not read {}: {err}", dir.display());
+            return;
+        }
+    };
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name.ends_with(".app") {
+            // fs::metadata follows symlinks, so a linked bundle counts.
+            if is_app_name(&name) && fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                out.push(path);
+            }
+        } else if depth < MAX_FOLDER_DEPTH && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            scan_folder(&path, depth + 1, out);
+        }
     }
+}
 
-    if !is_in_user_app_directory_with(path, directories) && metadata.application_category.is_none()
-    {
-        return false;
+/// Candidate bundle paths under `roots`, in root order.
+fn candidate_paths<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let roots: Vec<&Path> = roots.into_iter().collect();
+    let mut out = Vec::new();
+    for root in &roots {
+        scan_folder(root, 0, &mut out);
     }
+    out.retain(|p| is_in_applications_folder(p, roots.iter().copied()));
+    out
+}
 
-    true
+/// Keeps the first bundle for each bundle id (earlier roots win). Bundles
+/// without an id are all kept.
+fn dedupe_by_bundle_id(apps: Vec<(Option<String>, App)>) -> Vec<App> {
+    let mut seen = HashSet::new();
+    apps.into_iter()
+        .filter(|(id, _)| id.as_ref().is_none_or(|id| seen.insert(id.clone())))
+        .map(|(_, app)| app)
+        .collect()
 }
 
 fn select_app_name(path: &Path, metadata: &AppBundleMetadata) -> Option<String> {
@@ -232,73 +151,35 @@ fn extract_bundle_metadata(
     };
 
     AppBundleMetadata {
+        bundle_identifier: get_string(ns_string!("CFBundleIdentifier")),
         bundle_display_name: get_string(ns_string!("CFBundleDisplayName")),
         bundle_name: get_string(ns_string!("CFBundleName")),
-        application_category: get_string(ns_string!("LSApplicationCategoryType")),
         background_only: is_truthy(ns_string!("LSBackgroundOnly")),
     }
 }
 
-/// Extracts application metadata from a bundle URL.
-///
-/// Queries the bundle's `Info.plist` for display name and icon, with the
-/// following fallback chain for the app name:
-/// 1. `CFBundleDisplayName` - localized display name
-/// 2. `CFBundleName` - short bundle name
-/// 3. File stem from path (e.g., "Safari" from "Safari.app")
-///
-/// # Returns
-///
-/// `Some(App)` if the bundle is valid and has a determinable name, `None` otherwise.
-fn query_app(url: impl AsRef<NSURL>) -> Option<App> {
-    let url = url.as_ref();
-    let path = url.to_file_path()?;
-    let bundle = NSBundle::bundleWithURL(url)?;
+/// Reads a bundle's `Info.plist`; `None` for invalid or background-only bundles.
+fn query_app(path: PathBuf) -> Option<(Option<String>, App)> {
+    let url = NSURL::from_path(&path, true, None)?;
+    let bundle = NSBundle::bundleWithURL(&url)?;
     let info = bundle.infoDictionary()?;
     let metadata = extract_bundle_metadata(&info);
-    if !should_include_app(&path, &metadata) {
+    if metadata.background_only {
         return None;
     }
-
     let name = select_app_name(&path, &metadata)?;
-
-    Some(App { name, path })
+    Some((metadata.bundle_identifier, App { name, path }))
 }
 
-/// Returns all installed applications discovered via Launch Services.
-///
-/// Attempts to use the native `LSCopyAllApplicationURLs` API for comprehensive
-/// app discovery. If the API is unavailable (symbol not found or call fails),
-/// falls back to the cross-platform directory scanning approach.
-///
-/// # Arguments
-///
-/// * `store_icons` - Whether to load application icons (slower but needed for display)
+/// Returns the apps in Finder's Applications folder (`/Applications` and
+/// `/System/Applications`, with their plain subfolders), one per bundle id.
 pub fn get_installed_apps() -> Vec<App> {
-    let Some(registered_app_urls) = registered_app_urls() else {
-        error!("native app discovery unavailable, falling back to directory scan");
-        return fallback_get_installed_apps();
-    };
-
-    // Intermediate allocation into a vec allows us to parallelize the iteration, speeding up discovery by ~5x.
-    let urls: Vec<_> = registered_app_urls.into_iter().collect();
-
-    urls.into_iter().filter_map(query_app).collect()
-}
-
-fn is_nested_inside_another_app(app_path: &Path) -> bool {
-    // Walk up ancestors; if we find an *.app component that is NOT the last component,
-    // then this app is nested inside another app bundle.
-    let comps: Vec<_> = app_path.components().collect();
-    // Normalize: if path ends with ".../Foo.app", we look for any earlier "*.app".
-    for component in comps.iter().take(comps.len().saturating_sub(1)) {
-        if let std::path::Component::Normal(name) = component
-            && name.to_string_lossy().ends_with(".app")
-        {
-            return true;
-        }
-    }
-    false
+    info!("indexing apps in {APP_ROOTS:?}");
+    let apps = candidate_paths(APP_ROOTS.iter().map(Path::new))
+        .into_iter()
+        .filter_map(query_app)
+        .collect();
+    dedupe_by_bundle_id(apps)
 }
 
 fn is_helper_location(path: &Path) -> bool {
@@ -310,68 +191,145 @@ fn is_helper_location(path: &Path) -> bool {
         || s.contains("/Library/PrivilegedHelperTools/")
 }
 
-pub fn default_app_paths() -> [String; 4] {
-    let user_local_path = std::env::var("HOME").unwrap() + "/Applications/";
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    [
-        "/Applications/".to_string(),
-        user_local_path,
-        "/System/Applications/".to_string(),
-        "/System/Applications/Utilities/".to_string(),
-    ]
-}
+    fn included(p: &str) -> bool {
+        is_in_applications_folder(Path::new(p), APP_ROOTS.iter().map(Path::new))
+    }
 
-pub(crate) fn fallback_get_installed_apps() -> Vec<App> {
-    default_app_paths()
-        .into_iter()
-        .flat_map(discover_apps)
-        .collect()
-}
+    #[test]
+    fn applications_and_subfolders_are_included() {
+        assert!(included("/Applications/Discord.app"));
+        assert!(included("/Applications/Tourbillon.app"));
+        assert!(included("/Applications/Safari.app"));
+        assert!(included("/Applications/Utilities/Some Tool.app"));
+        assert!(included("/Applications/Games/Steam/Steam.app"));
+    }
 
-/// This gets all the installed apps in the given directory
-///
-/// Is a fallback from the method in [`crate::platform::macos::discovery::get_installed_apps`]
-///
-/// the directories are defined in [`crate::app::tile::elm::new`]
-fn discover_apps(dir: impl AsRef<Path>) -> Vec<App> {
-    info!("Indexing apps started");
-    let entries = match fs::read_dir(dir.as_ref()) {
-        Ok(entries) => entries.filter_map(Result::ok).collect::<Vec<_>>(),
-        Err(error) => {
-            error!(
-                "Could not read directry: {} because of:\n{}",
-                dir.as_ref().to_string_lossy(),
-                error
-            );
-            return Vec::new();
+    #[test]
+    fn system_applications_are_included() {
+        assert!(included("/System/Applications/Calculator.app"));
+        assert!(included("/System/Applications/System Settings.app"));
+        assert!(included("/System/Applications/Utilities/Terminal.app"));
+    }
+
+    #[test]
+    fn updater_copies_and_home_applications_are_excluded() {
+        let home = "/Users/someone";
+        for p in [
+            format!("{home}/Library/Application Support/Discord/0.0.330/Discord.app"),
+            format!("{home}/Library/Application Support/Claude/Claude.app"),
+            format!("{home}/.local/share/claude/Claude.app"),
+            format!("{home}/Applications/Chrome Apps.localized/YouTube.app"),
+            format!("{home}/Applications/Handler.app"),
+        ] {
+            assert!(!included(&p), "{p}");
         }
-    };
+    }
 
-    entries
-        .into_iter()
-        .filter_map(move |x| {
-            let file_type = match x.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) => {
-                    error!("Unable to map entries: {}", error);
-                    return None;
-                }
-            };
-            if !file_type.is_dir() {
-                return None;
-            }
+    #[test]
+    fn dmg_build_tmp_and_bak_copies_are_excluded() {
+        for p in [
+            "/Volumes/dmg.Xa12bC/Discord.app",
+            "/Volumes/Tourbillon/Tourbillon.app",
+            "/Users/someone/Library/Developer/Xcode/DerivedData/ravenink-abc/Build/Products/Debug/ravenink.app",
+            "/Users/someone/Documents/github/tourbillon/build/Tourbillon.app",
+            "/private/tmp/Tourbillon.app",
+            "/Applications/Falcon.app.bak",
+            "/Applications/.Hidden.app",
+            "/Applications/.app",
+            "/System/Cryptexes/App/System/Applications/Safari.app",
+            "/System/Library/CoreServices/Finder.app",
+        ] {
+            assert!(!included(p), "{p}");
+        }
+    }
 
-            let file_name_os = x.file_name();
-            let file_name = file_name_os.to_string_lossy().to_string();
+    #[test]
+    fn bundles_inside_apps_hidden_or_deep_folders_are_excluded() {
+        for p in [
+            "/Applications/Xcode.app/Contents/Applications/Simulator.app",
+            "/Applications/Discord.app/Contents/Frameworks/Discord Helper.app",
+            "/Applications/Foo.app/Contents/Library/LoginItems/FooLauncher.app",
+            "/Applications/.hidden/Foo.app",
+            "/Applications/a/b/c/d/Deep.app",
+        ] {
+            assert!(!included(p), "{p}");
+        }
+    }
 
-            if !file_name.ends_with(".app") {
-                return None;
-            }
+    #[test]
+    fn dedupe_keeps_first_bundle_id() {
+        let app = |name: &str, path: &str| App {
+            name: name.into(),
+            path: PathBuf::from(path),
+        };
+        let apps = vec![
+            (
+                Some("com.hnc.Discord".into()),
+                app("Discord", "/Applications/Discord.app"),
+            ),
+            (
+                Some("com.apple.Safari".into()),
+                app("Safari", "/Applications/Safari.app"),
+            ),
+            (
+                Some("com.hnc.Discord".into()),
+                app("Discord", "/Applications/Utilities/Discord.app"),
+            ),
+            (None, app("A", "/Applications/A.app")),
+            (None, app("B", "/Applications/B.app")),
+        ];
+        let paths: Vec<_> = dedupe_by_bundle_id(apps)
+            .into_iter()
+            .map(|a| a.path)
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/Applications/Discord.app",
+                "/Applications/Safari.app",
+                "/Applications/A.app",
+                "/Applications/B.app"
+            ]
+            .map(PathBuf::from)
+        );
+    }
 
-            let path = x.path();
+    #[test]
+    fn scan_skips_bak_hidden_files_and_bundle_contents() {
+        let tmp = std::env::temp_dir().join(format!("tb-discovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in [
+            "Good.app/Contents/Applications/Inner.app",
+            "Falcon.app.bak",
+            ".Hidden.app",
+            "Utilities/Tool.app",
+            "Utilities/.cache/Nope.app",
+        ] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        fs::write(tmp.join("File.app"), b"not a dir").unwrap();
+        let found = candidate_paths([tmp.as_path()]);
+        fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(
+            found,
+            [tmp.join("Good.app"), tmp.join("Utilities/Tool.app")]
+        );
+    }
 
-            let name = file_name.strip_suffix(".app").unwrap().to_string();
-            Some(App { name, path })
-        })
-        .collect()
+    /// Non-GUI check on the real machine:
+    /// `cargo test --lib discovery -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads this Mac's Applications folder"]
+    fn print_installed_apps() {
+        let apps = get_installed_apps();
+        for app in &apps {
+            println!("{}\t{}", app.name, app.path.display());
+        }
+        println!("{} apps", apps.len());
+        assert!(!apps.is_empty());
+    }
 }
