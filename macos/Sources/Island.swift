@@ -2,7 +2,7 @@
 //
 // Port of the mockup's N2a variant: three damped springs (width, height,
 // corner radius) integrated at 240 Hz, painted as a single path that is flush
-// with the top of the screen, with concave 10 pt "shoulders" joining it to
+// with the top of the screen, with concave 10 pt fillets joining it to
 // the screen edge. Open = stretch wide and flat, then drop into the panel
 // with overshoot; close = squash wide, then snap back into the notch.
 import AppKit
@@ -97,7 +97,7 @@ final class IslandPanel: NSPanel {
 // MARK: - shape view
 
 final class IslandView: NSView {
-    static let shoulder: CGFloat = 10
+    static let fillet: CGFloat = 10
     static let shadowPad: CGFloat = 40
 
     let shapeLayer = CAShapeLayer()
@@ -202,7 +202,7 @@ final class IslandView: NSView {
         let cx = bounds.midX
         let x0 = cx - w / 2, x1 = cx + w / 2
         let rad = max(0, min(r, h, w / 2))
-        let s = max(0, min(IslandView.shoulder, h - rad))
+        let s = max(0, min(IslandView.fillet, h - rad))
         let k: CGFloat = 0.5523
         p.move(to: CGPoint(x: x0 - s, y: 0))
         if s > 0 {
@@ -235,7 +235,7 @@ final class IslandView: NSView {
         let grown = shape.copy(using: &t) ?? shape
         let full = CGMutablePath()
         full.addPath(grown)
-        full.addRect(CGRect(x: bounds.midX - cw / 2 - IslandView.shoulder, y: -1, width: cw + 2 * IslandView.shoulder, height: 1.5))
+        full.addRect(CGRect(x: bounds.midX - cw / 2 - IslandView.fillet, y: -1, width: cw + 2 * IslandView.fillet, height: 1.5))
         shapeLayer.frame = bounds
         shapeLayer.path = full
         shapeLayer.shadowPath = shape

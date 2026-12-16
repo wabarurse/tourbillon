@@ -170,7 +170,7 @@ Snapping commands act on the window that was frontmost before the panel opened.
 **Settings** (⚙ in the notch band, ⌘, or `/settings`; double-clicking the app also opens it): General
 (browser, launcher/clipboard hotkeys, Caps Lock as ✦, launch at login), App Shortcuts,
 Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear), Performance
-(notch readout on/off, left/right value, accent, extras). Everything is
+(accent, extras, command-line tool). Everything is
 stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in extra
 sections the daemon ignores:
 
@@ -188,9 +188,6 @@ skip_concealed = true       # org.nspasteboard.ConcealedType/TransientType
 ignore = ["com.1password.1password", "com.bitwarden.desktop"]
 
 [perf]
-shoulders = true            # live readout beside the notch
-left = "cpu"                # cpu | w (package watts) | temp (max °C) | gpu | ram | none
-right = "w"
 accent = false              # one accent colour for ≥ 80 °C / ≥ 90 % load
 extras = []                 # thermal, fan, load, procs
 ```
@@ -223,15 +220,11 @@ IOAccelerator “Device Utilization %” and `gpu-core-count`. Anything a machin
 Temperatures are per sensor group: Apple doesn't map die sensors to cores, so per-core °C is an
 approximation and the cluster / overall max are the honest numbers.
 
-**In the app.** A readout sits beside the notch (default: CPU % left, package W right; Settings ›
-Performance picks the values, turns it off, or enables the accent). Click it, or type `/perf` in the
-launcher, for the Performance panel: tabs CPU · GPU · Memory · Power with live numbers, a big number, the
+**In the app.** Type `/perf` in the launcher (or send the `perf` command) for the Performance panel: tabs CPU · GPU · Memory · Power with live numbers, a big number, the
 page's items and an always-on 60 s graph. ←→ page, ↑↓ item, ⏎/⇥ graph metric, hover for exact values,
-⌥P pause, Esc back to “/” (or close), a click outside closes. The readout appears only on a display with
-a camera notch. Sampling runs once a second and only while the readout or the panel can be seen (not
-with the displays asleep, the session switched away, or both chips set to Nothing), and reads only
-what is shown: the default chips (CPU %, package W) cost ≈ 0.7 % of one core; the open panel (clocks,
-bandwidth, temperatures) ≈ 1.5 %. `tourbillon probe --cost [secs] [needs]` measures it.
+⌥P pause, Esc back to “/” (or close), a click outside closes. Settings › Performance enables the accent
+colour and the extra rows. Sampling runs once a second and only while the panel is open; the open panel
+(clocks, bandwidth, temperatures) costs ≈ 1.5 % of one core. `tourbillon probe --cost [secs] [needs]` measures it.
 
 **In a terminal.** `tourbillon watch` opens a btop-style TUI (cpu graph + cores list, mem, gpu, power,
 optional extra box). Ctrl-C quits; the bottom row is left empty. Unlisted keys: `1`–`5` toggle the boxes,

@@ -47,7 +47,7 @@ pub const HID_EVERY: Duration = Duration::from_secs(10);
 /// What a consumer shows; everything else is skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// Temperatures (panel, `watch`, a "max °C" chip).
+    /// Temperatures (panel, `watch`).
     pub temps: bool,
     /// Thermal level, fans, load average.
     pub extras: bool,
