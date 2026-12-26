@@ -278,13 +278,145 @@ pub enum ConfigError {
     Exists(PathBuf),
 }
 
-/// Why [`KeysConfig::prepare_save`] refused.
+/// Why [`KeysConfig::patch_file`] refused.
 #[derive(Debug, thiserror::Error)]
 pub enum SaveRefused {
+    /// The mouse settings sent by Settings don't parse.
     #[error("Not saved: invalid mouse settings ({0})")]
     InvalidMouse(String),
+    /// The change touches `[mouse]`, but the file's `[mouse]` is invalid:
+    /// editing it from Settings would replace it with the defaults.
+    #[error("Not saved: fix [mouse] in the file first ({0}), then click Retry in General.")]
+    MouseLocked(String),
     #[error("Not saved: {0}. Fix the file, then click Retry in General.")]
     Unparseable(ConfigError),
+    #[error("Not saved: {0}")]
+    Other(String),
+}
+
+/// The config a running app works with, its file and the state of both.
+/// Every change of `config` bumps `generation`; the Settings window loads
+/// `config` together with `generation` and sends that generation back with
+/// each save, so a save based on an outdated snapshot is refused instead of
+/// writing stale values.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    pub path: PathBuf,
+    pub config: KeysConfig,
+    /// Shown in Settings next to Retry; while set, Retry re-reads the file.
+    pub error: Option<String>,
+    pub generation: u64,
+}
+
+impl ConfigStore {
+    pub fn new(path: PathBuf, config: KeysConfig, error: Option<String>) -> Self {
+        Self {
+            path,
+            config,
+            error,
+            generation: 1,
+        }
+    }
+
+    /// Save a change from Settings: `incoming` is the window's config,
+    /// loaded at `generation`. Only what it changed is written, onto the
+    /// file as it is now ([`KeysConfig::patch_file`]); then it is the
+    /// running config. A broken file sets [`Self::error`] (so Retry shows
+    /// and re-reads it).
+    pub fn save(&mut self, incoming: &KeysConfig, generation: u64) -> Result<(), String> {
+        if generation != self.generation {
+            return Err(
+                "Not saved: the settings were reloaded from the file meanwhile. Try again.".into(),
+            );
+        }
+        let cfg = KeysConfig::patch_file(&self.config, incoming, &self.path)
+            .inspect_err(|e| {
+                if let SaveRefused::Unparseable(err) = e {
+                    self.error = Some(err.to_string());
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        cfg.save(&self.path).map_err(|e| e.to_string())?;
+        self.error = cfg.mouse_error();
+        self.config = cfg;
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Re-read the file if it had an error (it may have been fixed by hand).
+    /// Still broken: the running config stays. Returns whether `config`
+    /// changed.
+    pub fn reread_if_broken(&mut self) -> bool {
+        if self.error.is_none() {
+            return false;
+        }
+        let before = self.config.clone();
+        self.error = KeysConfig::reload(&self.path, &mut self.config);
+        let changed = self.config != before;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+}
+
+/// One changed value: its JSON path and the new value (`None` = removed).
+type Change = (Vec<String>, Option<serde_json::Value>);
+
+/// The leaves where `new` differs from `old`. Objects are compared key by
+/// key; anything else (arrays such as `apps` or `mouse.buttons`, strings,
+/// numbers) is one value.
+fn json_diff(
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<Change>,
+) {
+    use serde_json::Value::Object;
+    match (old, new) {
+        (Object(a), Object(b)) => {
+            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                path.push(k.clone());
+                match (a.get(k), b.get(k)) {
+                    (Some(x), Some(y)) => json_diff(x, y, path, out),
+                    (_, y) => out.push((path.clone(), y.cloned())),
+                }
+                path.pop();
+            }
+        }
+        _ if old != new => out.push((path.clone(), Some(new.clone()))),
+        _ => {}
+    }
+}
+
+fn json_apply(target: &mut serde_json::Value, (path, value): &Change) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut at = target;
+    for p in parents {
+        if !at.is_object() {
+            *at = serde_json::Value::Object(Default::default());
+        }
+        at = at
+            .as_object_mut()
+            .expect("just made an object")
+            .entry(p.clone())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    }
+    if !at.is_object() {
+        *at = serde_json::Value::Object(Default::default());
+    }
+    let obj = at.as_object_mut().expect("just made an object");
+    match value {
+        Some(v) => {
+            obj.insert(last.clone(), v.clone());
+        }
+        None => {
+            obj.remove(last);
+        }
+    }
 }
 
 impl KeysConfig {
@@ -333,32 +465,60 @@ impl KeysConfig {
         })
     }
 
-    /// Check a config sent by the Settings window (`self`, based on the
-    /// in-memory `memory`) before it is written to `path`:
+    /// A Settings save is a patch, not a whole-file write. `base` is the
+    /// snapshot the Settings window was given and `incoming` what it sends
+    /// back; only the values that differ between the two are applied, to the
+    /// file as it is on disk *now*. So nothing the user didn't change in
+    /// this save is ever replaced: hand edits since the app read the file
+    /// survive, and stale or default settings in memory never reach disk.
+    /// Returns the config to write and run with.
     ///
-    /// * its `[mouse]` must be valid (a bad one would silently turn every
-    ///   mouse feature off and drop the bindings on the next save);
-    /// * a file that doesn't parse is never replaced (that would drop
-    ///   everything the user wrote);
-    /// * if the mouse settings weren't touched in this save, the file's
-    ///   `[mouse]` is kept as it is now: hand edits since the app read it
-    ///   survive, and so does an invalid section (written back verbatim).
-    pub fn prepare_save(mut self, memory: &KeysConfig, path: &Path) -> Result<Self, SaveRefused> {
-        if let Some(bad) = &self.mouse.invalid {
+    /// Refused when the file doesn't parse (nothing to patch, and replacing
+    /// it would drop everything), when `incoming`'s `[mouse]` doesn't parse,
+    /// and when the change touches `[mouse]` while the file's `[mouse]` is
+    /// invalid. An untouched invalid `[mouse]` is written back verbatim.
+    /// A missing file is patched from `base`.
+    pub fn patch_file(
+        base: &KeysConfig,
+        incoming: &KeysConfig,
+        path: &Path,
+    ) -> Result<Self, SaveRefused> {
+        if let Some(bad) = &incoming.mouse.invalid {
             return Err(SaveRefused::InvalidMouse(bad.error.clone()));
         }
-        if !path.exists() {
-            return Ok(self);
-        }
-        let disk = Self::load(path).map_err(SaveRefused::Unparseable)?;
-        let untouched = MouseConfig {
-            invalid: None,
-            ..memory.mouse.clone()
+        let disk = if path.exists() {
+            Self::load(path).map_err(SaveRefused::Unparseable)?
+        } else {
+            base.clone()
         };
-        if self.mouse == untouched {
-            self.mouse = disk.mouse;
+        let json =
+            |c: &KeysConfig| serde_json::to_value(c).map_err(|e| SaveRefused::Other(e.to_string()));
+        let mut changes = Vec::new();
+        json_diff(
+            &json(base)?,
+            &json(incoming)?,
+            &mut Vec::new(),
+            &mut changes,
+        );
+        let touches_mouse = changes
+            .iter()
+            .any(|(p, _)| p.first().is_some_and(|k| k == "mouse"));
+        if touches_mouse && let Some(bad) = &disk.mouse.invalid {
+            return Err(SaveRefused::MouseLocked(bad.error.clone()));
         }
-        Ok(self)
+        let mut patched = json(&disk)?;
+        for change in &changes {
+            json_apply(&mut patched, change);
+        }
+        let mut out: KeysConfig =
+            serde_json::from_value(patched).map_err(|e| SaveRefused::Other(e.to_string()))?;
+        if !touches_mouse {
+            // Keeps an invalid section's raw text (JSON never carries it).
+            out.mouse = disk.mouse;
+        } else if let Some(bad) = &out.mouse.invalid {
+            return Err(SaveRefused::InvalidMouse(bad.error.clone()));
+        }
+        Ok(out)
     }
 
     /// Re-read `path` into a running app's `current` config. Returns the new

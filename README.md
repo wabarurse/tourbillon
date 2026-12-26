@@ -214,9 +214,13 @@ binding pass untouched. A bound button's click fires on press when it has only a
 release when it also has a hold, and after the double-click window when it has a double-click; if none of
 its bound triggers happened (a quick click on a hold-only button) the click is replayed where and with the
 modifiers it was pressed. Moving a bound button 7 px before anything fired turns it into a normal drag
-(middle-drag panning keeps working). A mistake in `[mouse]` only resets the mouse settings (the error
-shows in Settings, and your section is written back as it was); a file that doesn't parse at all is never
-overwritten from Settings. The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
+(middle-drag panning keeps working). A mistake in `[mouse]` (including an unknown key) only resets the
+mouse settings: the error shows in Settings, the Mouse controls are locked until it's fixed, and your
+section is written back as it was.
+
+Settings saves are patches: only what you changed is written, onto the file as it is on disk at that
+moment, so hand edits made while the app runs are never overwritten. A file that doesn't parse is never
+written (Retry re-reads it; until then the app keeps its current settings). The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
 checked every 3 s) or Gecko runs, and needs only Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
 `app:` / `launcher` directly instead.
 

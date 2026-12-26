@@ -25,7 +25,8 @@ uint8_t *tb_clip_image(uint64_t id, size_t *len);
 void tb_post_paste(void);
 
 char *tb_config_get(void);
-char *tb_config_set(const char *json);
+char *tb_config_set(const char *json, uint64_t generation);
+uint64_t tb_config_generation(void);
 char *tb_shortcut_glyphs(const char *s);
 char *tb_shortcut_make(uint16_t key_code, uint8_t mods);
 char *tb_shortcut_parse(const char *s);

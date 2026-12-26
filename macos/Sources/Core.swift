@@ -48,6 +48,8 @@ struct KeysStatus: Decodable {
     var config_path: String
     var config_exists: Bool
     var config_error: String?
+    /// Set while the file's [mouse] is invalid: mouse settings can't be edited.
+    var mouse_config_error: String?
     var history_count: Int
 }
 
@@ -166,12 +168,17 @@ enum Core {
     static func postPaste() { tb_post_paste() }
 
     static func config() -> KeysConfig? { decode(KeysConfig.self, tb_config_get()) }
-    static func setConfig(_ c: KeysConfig) -> ActionResult {
+    /// Save a change: `c` is the window's config, based on the snapshot of
+    /// `generation`. The core applies only what differs from that snapshot,
+    /// to the file as it is on disk now.
+    static func setConfig(_ c: KeysConfig, generation: UInt64) -> ActionResult {
         guard let d = try? JSONEncoder().encode(c), let s = String(data: d, encoding: .utf8) else {
             return ActionResult(ok: false, message: "encode failed")
         }
-        return decode(ActionResult.self, tb_config_set(s)) ?? ActionResult(ok: false, message: "no result")
+        return decode(ActionResult.self, tb_config_set(s, generation)) ?? ActionResult(ok: false, message: "no result")
     }
+    /// Changes whenever the core's config changes (a save or a re-read of the file).
+    static func configGeneration() -> UInt64 { tb_config_generation() }
 
     private static var glyphCache: [String: [String]] = [:]
     static func glyphs(_ shortcut: String?) -> [String] {

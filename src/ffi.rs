@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::app::Actions;
 use crate::clipboard::{ClipHistory, Watcher, now_secs};
-use crate::config::{KeysConfig, SaveRefused};
+use crate::config::{ConfigStore, KeysConfig};
 use crate::gecko::GeckoConfig;
 use crate::hotkeys::{self, Daemon};
 use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
@@ -37,9 +37,8 @@ pub const HOTKEY_CLIPBOARD: u32 = 2;
 const REINDEX_AFTER: Duration = Duration::from_secs(120);
 
 struct State {
-    config_path: PathBuf,
-    config: KeysConfig,
-    config_error: Option<String>,
+    /// The config, its file, its error and its generation.
+    store: ConfigStore,
     launcher: Launcher,
     indexed_at: Instant,
     usage_path: PathBuf,
@@ -188,7 +187,7 @@ impl State {
     /// environment. It pauses while Gecko or Mac Mouse Fix runs so the two
     /// never rewrite the same events.
     fn sync_mouse(&mut self) {
-        let want = !self.no_keys && self.config.mouse.wants_tap();
+        let want = !self.no_keys && self.store.config.mouse.wants_tap();
         let blocker = if !want {
             None
         } else if mac_mouse_fix_running() {
@@ -207,12 +206,12 @@ impl State {
             }
             return;
         }
-        let hide = self.config.hide_if_frontmost;
+        let hide = self.store.config.hide_if_frontmost;
         if let Some(d) = self.mouse.as_mut() {
-            d.update(&self.config.mouse, hide);
+            d.update(&self.store.config.mouse, hide);
             return;
         }
-        match MouseDaemon::start(self.config.mouse.clone(), hide) {
+        match MouseDaemon::start(self.store.config.mouse.clone(), hide) {
             Ok(d) => self.mouse = Some(d),
             Err(e) => self.mouse_note = Some(e.to_string()),
         }
@@ -221,10 +220,10 @@ impl State {
     /// Start, update or stop the keyboard tap to match the config and the
     /// environment (Gecko running, Accessibility).
     fn sync_keys(&mut self) {
-        let want = !self.no_keys && self.config.enabled;
+        let want = !self.no_keys && self.store.config.enabled;
         let blocker = if self.no_keys {
             Some("Keyboard features disabled (--no-keys)".to_string())
-        } else if !self.config.enabled {
+        } else if !self.store.config.enabled {
             Some("Keyboard features are off (enabled = false)".to_string())
         } else if gecko_running() {
             Some("Paused while Gecko is running. Quit Gecko to use Tourbillon's hyper key, app shortcuts and snapping.".to_string())
@@ -245,14 +244,14 @@ impl State {
             self.keys_note = blocker;
             return;
         }
-        if self.config.hyper_key != self.remapped {
-            match hyper::set_caps_remap(self.config.hyper_key) {
-                Ok(()) => self.remapped = self.config.hyper_key,
+        if self.store.config.hyper_key != self.remapped {
+            match hyper::set_caps_remap(self.store.config.hyper_key) {
+                Ok(()) => self.remapped = self.store.config.hyper_key,
                 Err(e) => warn!("hidutil: {e}"),
             }
         }
-        let extra = extra_bindings(&self.config);
-        let keys_config = app_keys_config(&self.config);
+        let extra = extra_bindings(&self.store.config);
+        let keys_config = app_keys_config(&self.store.config);
         if let Some(d) = self.daemon.as_mut() {
             d.update(keys_config, Some(extra));
             self.keys_note = None;
@@ -282,9 +281,10 @@ impl State {
             "hyper_remapped": self.remapped,
             "mouse_running": self.mouse.is_some(),
             "mouse_note": self.mouse_note,
-            "config_path": self.config_path.to_string_lossy(),
-            "config_exists": self.config_path.exists(),
-            "config_error": self.config_error,
+            "config_path": self.store.path.to_string_lossy(),
+            "config_exists": self.store.path.exists(),
+            "config_error": self.store.error,
+            "mouse_config_error": self.store.config.mouse_error(),
             "history_count": self.history.len(),
         })
     }
@@ -338,9 +338,7 @@ pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
         config_path.display()
     );
     let mut state = State {
-        config_path,
-        config,
-        config_error,
+        store: ConfigStore::new(config_path, config, config_error),
         launcher,
         indexed_at: Instant::now(),
         usage_path,
@@ -420,7 +418,7 @@ pub extern "C" fn tb_reindex(force: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_query(q: *const c_char) -> *mut c_char {
     let q = unsafe { input(q) };
-    let r = with_state(|s| s.launcher.query(&q, &s.config)).unwrap_or_default();
+    let r = with_state(|s| s.launcher.query(&q, &s.store.config)).unwrap_or_default();
     out_json(&r)
 }
 
@@ -507,7 +505,7 @@ fn activate(id: &str, pid: i32) -> Result<Option<String>, String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_snap_list(q: *const c_char) -> *mut c_char {
     let q = unsafe { input(q) };
-    let rows = with_state(|s| snap_rows(&q, &s.config)).unwrap_or_default();
+    let rows = with_state(|s| snap_rows(&q, &s.store.config)).unwrap_or_default();
     out_json(&rows)
 }
 
@@ -517,7 +515,7 @@ pub unsafe extern "C" fn tb_snap_list(q: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_clip_poll() -> bool {
     with_state(|s| {
-        let changed = s.watcher.poll(&mut s.history, &s.config.clipboard);
+        let changed = s.watcher.poll(&mut s.history, &s.store.config.clipboard);
         if changed {
             s.history_dirty = true;
         }
@@ -614,30 +612,30 @@ pub extern "C" fn tb_post_paste() {
 /// The whole `shortcuts.toml` as JSON (shortcuts as strings like "hyper+c").
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_config_get() -> *mut c_char {
-    let v = with_state(|s| serde_json::to_value(&s.config).unwrap_or_default()).unwrap_or_default();
+    let v = with_state(|s| serde_json::to_value(&s.store.config).unwrap_or_default())
+        .unwrap_or_default();
     out_json(&v)
 }
 
-/// Replace the config (JSON in the shape of [`tb_config_get`]), save it to
-/// `shortcuts.toml` and apply it. Returns `{"ok":bool,"message":…}`.
+/// [`ConfigStore::generation`]: reload Settings when it changes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tb_config_set(j: *const c_char) -> *mut c_char {
+pub extern "C" fn tb_config_generation() -> u64 {
+    with_state(|s| s.store.generation).unwrap_or(0)
+}
+
+/// Save a change from Settings. `j` is the whole config (JSON in the shape
+/// of [`tb_config_get`]) as the window has it, based on the snapshot of
+/// `generation`; only what differs from that snapshot is applied, to the
+/// file as it is on disk now (see [`KeysConfig::patch_file`]), then the
+/// result is saved and applied. A stale generation is refused (the window
+/// reloads and the user tries again). Returns `{"ok":bool,"message":…}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_config_set(j: *const c_char, generation: u64) -> *mut c_char {
     let j = unsafe { input(j) };
     let res = with_state(|s| -> Result<(), String> {
-        let cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
-        let cfg = cfg
-            .prepare_save(&s.config, &s.config_path)
-            .inspect_err(|e| {
-                // Shows Retry in General, and makes Retry re-read the file.
-                if let SaveRefused::Unparseable(err) = e {
-                    s.config_error = Some(err.to_string());
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        cfg.save(&s.config_path).map_err(|e| e.to_string())?;
-        s.history.set_limit(cfg.clipboard.history);
-        s.config_error = cfg.mouse_error();
-        s.config = cfg;
+        let incoming: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        s.store.save(&incoming, generation)?;
+        s.history.set_limit(s.store.config.clipboard.history);
         s.sync();
         Ok(())
     })
@@ -703,9 +701,8 @@ pub extern "C" fn tb_keys_refresh() -> *mut c_char {
     let v = with_state(|s| {
         // A broken file may have been fixed by hand since: read it again.
         // Still broken: keep the settings the app runs with.
-        if s.config_error.is_some() {
-            s.config_error = KeysConfig::reload(&s.config_path, &mut s.config);
-            s.history.set_limit(s.config.clipboard.history);
+        if s.store.reread_if_broken() {
+            s.history.set_limit(s.store.config.clipboard.history);
         }
         s.sync();
         s.status()

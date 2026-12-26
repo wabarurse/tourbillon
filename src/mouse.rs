@@ -62,8 +62,11 @@ pub struct InvalidMouse {
     pub raw: toml::Value,
 }
 
-/// `[mouse]` in `shortcuts.toml`.
+/// `[mouse]` in `shortcuts.toml`. Unknown keys (a typo like `reverse_weel`
+/// or `[[mouse.button]]`) make the section invalid instead of vanishing on
+/// the next save.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MouseConfig {
     /// Flip the direction of mouse wheels (not trackpads or Magic Mouse).
     #[serde(default)]
@@ -135,6 +138,7 @@ impl MouseConfig {
 
 /// One `[[mouse.buttons]]` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MouseBinding {
     #[serde(deserialize_with = "button_number")]
     pub button: u8,
@@ -1013,102 +1017,167 @@ action = "app:com.apple.Safari"
         assert!(from_ui.mouse.invalid.is_none());
     }
 
-    /// The Settings save flow against a real file (`prepare_save` + `save`)
-    /// and the app's re-read (`reload`).
+    /// What the Settings window holds: the config as JSON (what
+    /// `tb_config_get` returns) and the generation it was loaded at.
+    struct Window {
+        config: crate::config::KeysConfig,
+        generation: u64,
+    }
+
+    fn open(s: &crate::config::ConfigStore) -> Window {
+        let json = serde_json::to_string(&s.config).unwrap();
+        Window {
+            config: serde_json::from_str(&json).unwrap(),
+            generation: s.generation,
+        }
+    }
+
+    /// The Settings save flow the way the app drives it: Settings loads the
+    /// config with its generation, edits it and saves it back through
+    /// `ConfigStore::save` (tb_config_set); background re-reads (Retry, the
+    /// 3 s timer, Gecko launch/quit) go through `reread_if_broken`
+    /// (tb_keys_refresh). A save is a patch of the file as it is on disk.
     #[test]
-    fn saving_and_reloading_keep_the_users_file() {
-        use crate::config::{KeysConfig, SaveRefused};
+    fn settings_saves_are_patches_of_the_file() {
+        use crate::config::{ConfigStore, KeysConfig};
         let dir = std::env::temp_dir().join(format!("tb-mouse-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shortcuts.toml");
         let write = |t: &str| std::fs::write(&path, t).unwrap();
         let read = || std::fs::read_to_string(&path).unwrap();
-        // What the Settings window sends: JSON of the in-memory config.
-        let ui = |c: &KeysConfig| -> KeysConfig {
-            serde_json::from_str(&serde_json::to_string(c).unwrap()).unwrap()
+        let disk = || KeysConfig::load(&path).unwrap();
+        let app = "[[apps]]\nname = \"Zen\"\nbundle_id = \"app.zen\"\nshortcut = \"hyper+z\"\n";
+        let broken_mouse = "[mouse]\nreverse_wheel = true\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"clik\"\naction = \"launcher\"\n";
+        // Like tb_init: the file, else defaults with the load error.
+        let start = || match KeysConfig::load(&path) {
+            Ok(c) => {
+                let e = c.mouse_error();
+                ConfigStore::new(path.clone(), c, e)
+            }
+            Err(e) => ConfigStore::new(path.clone(), KeysConfig::default(), Some(e.to_string())),
         };
-        let save = |incoming: KeysConfig, memory: &KeysConfig| {
-            incoming
-                .prepare_save(memory, &path)
-                .inspect(|c| c.save(&path).unwrap())
-        };
-        let broken_mouse = "hyper_key = false\n[mouse]\nreverse_wheel = true\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"clik\"\naction = \"launcher\"\n";
 
-        // A missing file can be written.
+        // A missing file is written from the change.
         let _ = std::fs::remove_file(&path);
-        let memory = KeysConfig::default();
-        assert!(save(ui(&memory), &memory).is_ok());
+        let mut store = start();
+        let mut w = open(&store);
+        w.config.hide_if_frontmost = true;
+        store.save(&w.config, w.generation).unwrap();
+        assert!(disk().hide_if_frontmost);
 
-        // Invalid [mouse] on disk, mouse untouched in Settings: written back as is.
-        write(broken_mouse);
-        let memory = KeysConfig::load(&path).unwrap();
-        let mut other = ui(&memory);
-        other.clipboard.history = 100;
-        let saved = save(other, &memory).unwrap();
-        assert!(
-            read().contains("clik") && saved.mouse_error().is_some(),
-            "{}",
-            read()
+        // Flow 2: broken at startup (running on defaults), fixed by hand,
+        // then a toggle without Retry: only the toggle is written, the hand
+        // fixed file (apps, hyper_key) survives.
+        write("hyper_key = fals\n");
+        let mut store = start();
+        assert!(store.error.is_some() && store.config.apps.is_empty());
+        let mut w = open(&store);
+        write(&format!("hyper_key = false\n{app}"));
+        w.config.clipboard.history = 100;
+        store.save(&w.config, w.generation).unwrap();
+        let d = disk();
+        assert_eq!(
+            (d.apps.len(), d.hyper_key, d.clipboard.history),
+            (1, false, 100)
         );
-        // Mouse edited in Settings: the edit replaces the broken section.
-        let mut edited = ui(&saved);
-        edited.mouse.linear_wheel = true;
-        let saved = save(edited, &saved).unwrap();
-        assert!(!read().contains("clik") && saved.mouse_error().is_none());
+        assert_eq!(store.config.apps.len(), 1);
+        assert_eq!(store.error, None);
 
-        // [mouse] fixed by hand while the app had the broken one in memory:
-        // saving another setting keeps the hand fix, not the old section.
-        write(broken_mouse);
-        let memory = KeysConfig::load(&path).unwrap();
-        write("hyper_key = false\n[mouse]\nreverse_wheel = true\n");
-        let mut other = ui(&memory);
-        other.clipboard.history = 100;
-        let saved = save(other, &memory).unwrap();
-        assert!(saved.mouse.reverse_wheel && saved.mouse.invalid.is_none());
-        assert!(KeysConfig::load(&path).unwrap().mouse.reverse_wheel);
+        // Flow 1: [mouse] invalid, Settings open, [mouse] fixed by hand and
+        // re-read in the background. The window's outdated snapshot can't
+        // be saved; once reloaded (generation changed) its save keeps the fix.
+        write(&format!("{app}{broken_mouse}"));
+        let mut store = start();
+        let old = open(&store);
+        write(&format!("{app}[mouse]\nreverse_wheel = true\n"));
+        assert!(store.reread_if_broken());
+        assert_ne!(store.generation, old.generation, "Settings must notice");
+        assert!(store.config.mouse.reverse_wheel && store.error.is_none());
+        let mut stale = old;
+        stale.config.clipboard.history = 7;
+        assert!(store.save(&stale.config, stale.generation).is_err());
+        assert!(disk().mouse.reverse_wheel && disk().clipboard.history != 7);
+        let mut w = open(&store);
+        w.config.clipboard.history = 7;
+        store.save(&w.config, w.generation).unwrap();
+        let d = disk();
+        assert!(d.mouse.reverse_wheel && d.clipboard.history == 7 && d.apps.len() == 1);
 
-        // Settings sending a [mouse] that doesn't parse is refused, file untouched.
-        let before = read();
-        let mut json = serde_json::to_value(&saved).unwrap();
+        // Flow 4: with [mouse] invalid, a mouse edit is refused (it would
+        // replace the section with the defaults); other edits keep the
+        // section verbatim.
+        write(&format!("{app}{broken_mouse}"));
+        let mut store = start();
+        let mut w = open(&store);
+        w.config.mouse.linear_wheel = true;
+        let err = store.save(&w.config, w.generation).unwrap_err();
+        assert!(err.contains("fix [mouse]"), "{err}");
+        assert!(read().contains("clik"));
+        let mut w = open(&store);
+        w.config.hide_if_frontmost = true;
+        store.save(&w.config, w.generation).unwrap();
+        assert!(read().contains("clik") && disk().hide_if_frontmost && disk().apps.len() == 1);
+
+        // Flow 3: unknown keys in [mouse] make it invalid instead of being
+        // dropped by the next save.
+        for (typo, marker) in [
+            ("[mouse]\nreverse_weel = true\n", "reverse_weel"),
+            (
+                "[[mouse.button]]\nbutton = 4\ntrigger = \"click\"\naction = \"launcher\"\n",
+                "[[mouse.button]]",
+            ),
+            (
+                "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"launcher\"\nmodifier = \"cmd\"\n",
+                "modifier",
+            ),
+        ] {
+            write(typo);
+            let mut store = start();
+            assert!(
+                store
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("[mouse]")),
+                "{typo}"
+            );
+            let mut w = open(&store);
+            w.config.hide_if_frontmost = true;
+            store.save(&w.config, w.generation).unwrap();
+            assert!(read().contains(marker), "{typo} -> {}", read());
+        }
+
+        // A [mouse] from Settings that doesn't parse is refused; a recorded
+        // keypad + (which didn't parse before) saves.
+        write(app);
+        let mut store = start();
+        let w = open(&store);
+        let mut json = serde_json::to_value(&w.config).unwrap();
         json["mouse"]["buttons"] =
             serde_json::json!([{"button": 4, "trigger": "click", "action": "key:bogus"}]);
         let bad: KeysConfig = serde_json::from_value(json.clone()).unwrap();
-        assert!(matches!(
-            save(bad, &saved),
-            Err(SaveRefused::InvalidMouse(_))
-        ));
-        assert_eq!(read(), before);
-        // ...while a recorded keypad + (which didn't parse before) now saves.
+        assert!(store.save(&bad, w.generation).is_err());
+        assert!(disk().mouse.buttons.is_empty());
         json["mouse"]["buttons"][0]["action"] = serde_json::json!("key:keypad+");
         let keypad: KeysConfig = serde_json::from_value(json).unwrap();
-        let saved = save(keypad, &saved).unwrap();
-        assert_eq!(saved.mouse.buttons.len(), 1);
-        assert_eq!(
-            KeysConfig::load(&path).unwrap().mouse.buttons,
-            saved.mouse.buttons
-        );
+        store.save(&keypad, w.generation).unwrap();
+        assert_eq!(disk().mouse.buttons.len(), 1);
 
-        // A file that doesn't parse at all is never replaced.
+        // The file breaks while running: the save is refused with an error
+        // (so Retry shows), nothing is written, and re-reads keep the
+        // running settings until it's fixed.
+        write("hyper_key = false\n");
+        let mut store = start();
+        let mut w = open(&store);
         write("hyper_key = fals\n");
-        assert!(matches!(
-            save(ui(&saved), &saved),
-            Err(SaveRefused::Unparseable(_))
-        ));
+        w.config.hide_if_frontmost = true;
+        assert!(store.save(&w.config, w.generation).is_err());
+        assert!(store.error.is_some());
         assert_eq!(read(), "hyper_key = fals\n");
-
-        // Re-reading a broken file keeps the running settings (caps stays off).
-        let mut running = saved.clone();
-        assert!(!running.hyper_key);
-        assert!(KeysConfig::reload(&path, &mut running).is_some());
-        assert_eq!(running, saved);
-        // Fixed by hand: the re-read picks it up and clears the error.
-        write("hyper_key = true\n");
-        assert_eq!(KeysConfig::reload(&path, &mut running), None);
-        assert!(running.hyper_key);
-        // A deleted file keeps them too.
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(KeysConfig::reload(&path, &mut running), None);
-        assert!(running.hyper_key);
+        assert!(!store.reread_if_broken());
+        assert!(!store.config.hyper_key, "caps must not turn hyper on");
+        write(&format!("hyper_key = false\n{app}"));
+        assert!(store.reread_if_broken());
+        assert_eq!((store.config.apps.len(), store.error.clone()), (1, None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

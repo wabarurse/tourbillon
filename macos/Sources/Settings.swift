@@ -16,6 +16,9 @@ final class SettingsModel: ObservableObject {
     @Published var newTrigger = "click"
     var onApplied: ((KeysConfig) -> Void)?
     private var monitor: Any?
+    /// The core's config generation `config` was loaded at; sent with every
+    /// save so a save based on an outdated snapshot is refused.
+    private var generation: UInt64 = 0
 
     init() {
         config = Core.config() ?? KeysConfig(enabled: true, hyper_key: true, hyper_tap_escape: false, hide_if_frontmost: false,
@@ -23,31 +26,47 @@ final class SettingsModel: ObservableObject {
                                              launcher: LauncherConfig(hotkey: "opt+space", clipboard_hotkey: "shift+cmd+v", browser: "", search_url: "https://www.google.com/search?q=%s", launch_at_login: false),
                                              clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []),
                                              perf: .defaults, mouse: .defaults)
+        generation = Core.configGeneration()
         refreshStatus()
     }
 
     func reload() {
-        if let c = Core.config() { config = c }
+        loadConfig()
         refreshStatus()
     }
+
+    /// Take the core's config as it is now; an old "Not saved" no longer applies.
+    private func loadConfig() {
+        if let c = Core.config() { config = c }
+        generation = Core.configGeneration()
+        error = nil
+    }
+
+    /// Whether the core's config changed since it was loaded here (a re-read
+    /// on Retry, the 3 s timer or Gecko quitting).
+    var isStale: Bool { Core.configGeneration() != generation }
 
     func refreshStatus() {
         status = Core.keysStatus()
         historyCount = status?.history_count ?? 0
+        if isStale && recording == nil {
+            loadConfig()
+            onApplied?(config)
+        }
     }
 
     func update(_ f: (inout KeysConfig) -> Void) {
         var c = config
         f(&c)
         guard c != config else { return }
-        let r = Core.setConfig(c)
+        let r = Core.setConfig(c, generation: generation)
         if r.ok {
-            // The core may keep parts of the file as they are on disk (e.g. a
-            // hand-edited [mouse]): show what it actually saved.
-            config = Core.config() ?? c
-            error = nil
-            onApplied?(c)
+            // Only this change was applied, to the file as it is on disk:
+            // show what was actually saved.
+            loadConfig()
+            onApplied?(config)
         } else {
+            if isStale { loadConfig() }
             error = r.message
         }
         refreshStatus()
@@ -379,14 +398,17 @@ struct GeneralTab: View {
                 if let e = s?.config_error { Text(e).font(.callout).foregroundStyle(.red) }
             }
             Spacer()
-            if s?.trusted == false {
-                Button("Open Accessibility…") {
-                    Core.requestAccessibility()
-                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
+            VStack(alignment: .trailing, spacing: 6) {
+                if s?.trusted == false {
+                    Button("Open Accessibility…") {
+                        Core.requestAccessibility()
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
+                    }
                 }
-            } else {
-                // Also re-reads shortcuts.toml if it had errors.
-                Button("Retry") { Core.keysRefresh(); model.reload(); model.onApplied?(model.config) }
+                // Always there for a file error (it's what "Not saved… click Retry" points to).
+                if s?.trusted != false || s?.config_error != nil {
+                    RetryButton(model: model)
+                }
             }
         }
     }
@@ -644,6 +666,14 @@ enum CLITool {
     }
 }
 
+/// Re-checks the taps and re-reads shortcuts.toml if it had errors.
+struct RetryButton: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
+        Button("Retry") { Core.keysRefresh(); model.reload(); model.onApplied?(model.config) }
+    }
+}
+
 /// A menu of mouse-button actions in the trailing box style. `pick` gets an
 /// action string; "key:" means "record a key", "app:" means "choose an app".
 struct ActionMenu: View {
@@ -742,8 +772,26 @@ struct MouseTab: View {
         model.setMouse(button, trigger, a)
     }
 
+    /// The file's [mouse] is invalid: editing here would replace it with the
+    /// defaults (and drop its bindings), so the controls are off until it's fixed.
+    var locked: Bool { model.status?.mouse_config_error != nil }
+
     var body: some View {
         Form {
+            if let e = model.status?.mouse_config_error {
+                Section {
+                    HStack(alignment: .top) {
+                        MonoIcon(symbol: "exclamationmark")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                            Text("Fix [mouse] in \(model.status?.config_path ?? "shortcuts.toml"), then click Retry. Until then these settings can't be changed here.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        RetryButton(model: model)
+                    }
+                }
+            }
             Section {
                 Toggle(isOn: binding(\.reverse_wheel)) {
                     HStack { MonoIcon(symbol: "arrow.up.arrow.down"); Text("Reverse scroll direction") }
@@ -760,6 +808,7 @@ struct MouseTab: View {
                 Text("Only notched mouse wheels. Trackpads and Magic Mouse keep their own scrolling.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            .disabled(locked)
             Section {
                 ForEach(model.config.mouse.buttons, id: \.self) { b in
                     let target = SettingsModel.mouseTarget(b.button, b.trigger)
@@ -786,6 +835,7 @@ struct MouseTab: View {
                 Text("Other buttons and clicks work as usual. With a double-click binding, that button's single click waits \(model.config.mouse.double_click_ms) ms; holds fire after \(model.config.mouse.hold_ms) ms.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            .disabled(locked)
             Section("Add a binding") {
                 LabeledContent {
                     TrailingPicker(options: (3...8).map { ($0, mouseButtonName($0)) }, selection: $model.newButton)
@@ -805,7 +855,9 @@ struct MouseTab: View {
                     }
                 } label: { HStack { MonoIcon(symbol: "plus"); Text("Action") } }
             }
-            if let e = model.status?.config_error {
+            .disabled(locked)
+            // Any other file error (the [mouse] one is shown above).
+            if let e = model.status?.config_error, model.status?.mouse_config_error == nil {
                 Section {
                     HStack(alignment: .top) {
                         MonoIcon(symbol: "exclamationmark")

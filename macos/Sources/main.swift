@@ -57,7 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // never reset) and is a no-op when nothing changed.
             let before = self.settings.model.status
             let s = Core.mouseRefresh()
-            if s?.mouse_running != before?.mouse_running || s?.mouse_note != before?.mouse_note {
+            // refreshStatus also reloads Settings when the core re-read the file.
+            if s?.mouse_running != before?.mouse_running || s?.mouse_note != before?.mouse_note
+                || self.settings.model.isStale {
                 self.settings.model.refreshStatus()
             }
         })
