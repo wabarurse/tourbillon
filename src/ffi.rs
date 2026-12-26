@@ -634,10 +634,15 @@ pub unsafe extern "C" fn tb_config_set(j: *const c_char, generation: u64) -> *mu
     let j = unsafe { input(j) };
     let res = with_state(|s| -> Result<(), String> {
         let incoming: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
-        s.store.save(&incoming, generation)?;
-        s.history.set_limit(s.store.config.clipboard.history);
-        s.sync();
-        Ok(())
+        let before = s.store.generation;
+        let saved = s.store.save(&incoming, generation);
+        // Also on a refused save that switched to the file (a conflict):
+        // the taps, hotkeys and history must run what the store now has.
+        if s.store.generation != before {
+            s.history.set_limit(s.store.config.clipboard.history);
+            s.sync();
+        }
+        saved
     })
     .unwrap_or_else(|| Err("not initialised".into()));
     out_json(&match res {

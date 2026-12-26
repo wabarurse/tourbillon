@@ -409,6 +409,48 @@ fn json_diff(
     }
 }
 
+/// The file a save replaces: `path`, or the final target when `path` is a
+/// symlink. A dangling link is an error (replacing it would cut the link).
+fn save_target(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "it is a symlink to a missing or unreachable file ({e}); not replacing the link"
+                ),
+            )
+        }),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` to a new `tmp`, flushed to disk, with `perms` (the old
+/// file's) if given.
+fn write_synced(
+    tmp: &Path,
+    bytes: &[u8],
+    perms: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    if let Some(p) = &perms {
+        // Never wider than the old file, even for a moment.
+        open.mode(p.mode() & 0o777);
+    }
+    let _ = std::fs::remove_file(tmp); // a leftover of a crashed save
+    let mut f = open.open(tmp)?;
+    f.write_all(bytes)?;
+    if let Some(p) = perms {
+        f.set_permissions(p)?;
+    }
+    f.sync_all()
+}
+
 /// The value at `path`, if there is one.
 fn json_get<'a>(v: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
     path.iter().try_fold(v, |at, k| at.get(k))
@@ -581,23 +623,34 @@ impl KeysConfig {
     /// Write the config, creating parent directories. Atomic: written to a
     /// temporary file next to it, then renamed over it, so a crash or a full
     /// disk never leaves half a file.
+    ///
+    /// A symlinked file (dotfiles) is written through: the link stays and its
+    /// target is replaced. A link to a missing file is refused rather than
+    /// replaced by a regular file. The file's permissions are kept.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
-        let dir = path
+        let err = |p: &Path| {
+            let p = p.to_path_buf();
+            move |e| ConfigError::Write(p, e)
+        };
+        let target = save_target(path).map_err(err(path))?;
+        let dir = target
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir).map_err(|e| ConfigError::Write(dir.to_path_buf(), e))?;
-        let name = path
+        std::fs::create_dir_all(dir).map_err(err(dir))?;
+        let name = target
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-        let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+        let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+        let written = write_synced(&tmp, text.as_bytes(), perms)
+            .and_then(|()| std::fs::rename(&tmp, &target));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        written.map_err(|e| ConfigError::Write(path.to_path_buf(), e))
+        written.map_err(err(path))
     }
 
     /// Every global binding. When two bindings share a shortcut the first one
@@ -768,6 +821,54 @@ mod tests {
         let text = cfg.to_toml().unwrap();
         assert!(text.contains("[perf]"), "{text}");
         assert_eq!(KeysConfig::from_toml(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn save_writes_through_symlinks_and_keeps_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("tb-config-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let target = dir.join("dotfiles").join("shortcuts.toml");
+        let link = dir.join("shortcuts.toml");
+        let mut cfg = KeysConfig::default();
+        cfg.save(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        // Saving through the link updates the target; the link stays a link.
+        cfg.hide_if_frontmost = true;
+        cfg.save(&link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(KeysConfig::load(&target).unwrap().hide_if_frontmost);
+        // Permissions survive the replace (0600 stays 0600).
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary file is left in either directory.
+        for d in [&dir, &dir.join("dotfiles")] {
+            let tmp = std::fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp-"));
+            assert!(!tmp, "{}", d.display());
+        }
+
+        // A dangling link is refused and left alone, not replaced by a file.
+        std::fs::remove_file(&target).unwrap();
+        assert!(cfg.save(&link).is_err());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

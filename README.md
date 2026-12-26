@@ -215,14 +215,17 @@ release when it also has a hold, and after the double-click window when it has a
 its bound triggers happened (a quick click on a hold-only button) the click is replayed where and with the
 modifiers it was pressed. Moving a bound button 7 px before anything fired turns it into a normal drag
 (middle-drag panning keeps working). A mistake in `[mouse]` (including an unknown key) only resets the
-mouse settings: the error shows in Settings, the Mouse controls are locked until it's fixed, and your
-section is written back as it was.
+mouse settings: the error shows in Settings, the Mouse controls are locked until it's fixed, and the
+section's keys and values are written back unchanged (comments inside it are not kept).
 
-Settings saves are patches: only what you changed is written, onto the file as it is on disk at that
-moment, so hand edits made while the app runs are never overwritten. If something you change was also
+Settings saves are patches: only the values you changed are written, onto the file as it is on disk at that
+moment, so values you edited by hand while the app runs are kept. If something you change was also
 changed in the file meanwhile (say an app added by hand), nothing is written and Settings reloads from the
-file so you can redo it. Saves are atomic (a temporary file renamed over the old one). A file that doesn't parse is never
-written (Retry re-reads it; until then the app keeps its current settings). The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
+file so you can redo it. Every save rewrites the whole file, though: comments and keys Tourbillon doesn't
+know are dropped (except inside an invalid `[mouse]`, see above). Saves are atomic (a temporary file, synced,
+renamed over the old one), keep the file's permissions, and write through a symlinked `shortcuts.toml` to
+its target; a symlink to a missing file is refused. A file that doesn't parse is never written (Retry
+re-reads it; until then the app keeps its current settings). The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
 checked every 3 s) or Gecko runs, and needs only Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
 `app:` / `launcher` directly instead.
 

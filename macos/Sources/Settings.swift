@@ -66,7 +66,12 @@ final class SettingsModel: ObservableObject {
             loadConfig()
             onApplied?(config)
         } else {
-            if isStale { loadConfig() }
+            // A conflict switched the core to the file: show and apply it
+            // (Carbon hotkeys, perf) like any reload.
+            if isStale {
+                loadConfig()
+                onApplied?(config)
+            }
             error = r.message
         }
         refreshStatus()
