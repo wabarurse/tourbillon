@@ -90,7 +90,7 @@ struct PerfConfig: Codable, Equatable {
 
 /// One `[[mouse.buttons]]` entry. action: "key:cmd+[", "snap:left_half",
 /// "app:<bundle id>", "launcher" or "clipboard".
-struct MouseBinding: Codable, Equatable {
+struct MouseBinding: Codable, Hashable {
     var button: Int
     var trigger: String   // click | double_click | hold
     var action: String
@@ -198,7 +198,6 @@ enum Core {
     static func setRecording(_ on: Bool) { tb_keys_set_recording(on) }
     @discardableResult
     static func mouseRefresh() -> KeysStatus? { decode(KeysStatus.self, tb_mouse_refresh()) }
-    static func mouseWaiting() -> Bool { tb_mouse_waiting() }
     @discardableResult
     static func requestAccessibility() -> Bool { tb_request_accessibility() }
 

@@ -50,12 +50,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Accessibility may be granted later: re-check while the tap isn't running.
         timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self, !noKeys else { return }
-            if !Core.keysRunning() {
-                if AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
-            } else if Core.mouseWaiting() {
-                // Mouse paused (e.g. Mac Mouse Fix was running): retry it alone,
-                // so a held hyper key is never reset.
-                Core.mouseRefresh()
+            if !Core.keysRunning() && AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
+            // Every tick: Mac Mouse Fix's helper is a UI element app, so no
+            // workspace launch/quit notification tells us when it starts or
+            // stops. This only touches the mouse tap (a held hyper key is
+            // never reset) and is a no-op when nothing changed.
+            let before = self.settings.model.status
+            let s = Core.mouseRefresh()
+            if s?.mouse_running != before?.mouse_running || s?.mouse_note != before?.mouse_note {
                 self.settings.model.refreshStatus()
             }
         })
@@ -67,10 +69,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 guard !noKeys else { return }
                 if app?.bundleIdentifier == "app.gecko.Gecko" { self?.refreshKeys() }
-                if app?.bundleIdentifier == "com.nuebling.mac-mouse-fix.helper" {
-                    Core.mouseRefresh()
-                    self?.settings.model.refreshStatus()
-                }
             }
         }
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in

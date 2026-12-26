@@ -38,7 +38,6 @@ bool tb_keys_running(void);
 void tb_keys_set_recording(bool on);
 bool tb_request_accessibility(void);
 char *tb_mouse_refresh(void);
-bool tb_mouse_waiting(void);
 
 // Performance monitor (thread-safe; sampling runs on a background thread).
 // needs: 1 temperatures, 2 extras (thermal, fans, load), 4 top processes,

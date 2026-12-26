@@ -94,7 +94,8 @@ pub struct KeysConfig {
     #[serde(default)]
     pub perf: PerfConfig,
     /// Mouse buttons and scroll wheel (Tourbillon.app); see [`crate::mouse`].
-    #[serde(default)]
+    /// A bad section falls back to the defaults without failing the rest.
+    #[serde(default, deserialize_with = "crate::mouse::lenient")]
     pub mouse: MouseConfig,
 }
 
@@ -292,7 +293,15 @@ impl KeysConfig {
     }
 
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
-        let body = toml::to_string_pretty(self)?;
+        let body = match &self.mouse.invalid {
+            None => toml::to_string_pretty(self)?,
+            // Write the user's broken [mouse] back as it was, not the defaults.
+            Some(bad) => {
+                let mut table = toml::Table::try_from(self)?;
+                table.insert("mouse".into(), bad.raw.clone());
+                toml::to_string_pretty(&table)?
+            }
+        };
         Ok(format!(
             "# tourbillon keyboard shortcuts. Shortcut syntax: [hyper|ctrl|opt|shift|cmd+]...key\n\
              # e.g. \"hyper+g\", \"opt+left\", \"ctrl+opt+shift+right\". See README.md.\n\n{body}"
@@ -303,6 +312,41 @@ impl KeysConfig {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_path_buf(), e))?;
         Self::from_toml(&text).map_err(|e| ConfigError::Toml(path.to_path_buf(), e))
+    }
+
+    /// Why `[mouse]` was ignored, if it was.
+    pub fn mouse_error(&self) -> Option<String> {
+        self.mouse.invalid.as_ref().map(|bad| {
+            format!(
+                "[mouse] ignored (mouse features use defaults): {}",
+                bad.error
+            )
+        })
+    }
+
+    /// `self` came from the Settings window, which never sees an invalid
+    /// `[mouse]`. If the mouse settings weren't touched, keep `old`'s
+    /// invalid section so saving doesn't replace it with the defaults.
+    pub fn keep_invalid_mouse(&mut self, old: &KeysConfig) {
+        let Some(bad) = &old.mouse.invalid else {
+            return;
+        };
+        let untouched = MouseConfig {
+            invalid: None,
+            ..old.mouse.clone()
+        };
+        if self.mouse == untouched {
+            self.mouse.invalid = Some(bad.clone());
+        }
+    }
+
+    /// Refuse to replace a file that doesn't parse (it would silently drop
+    /// everything the user wrote); a missing file is fine.
+    pub fn check_overwritable(path: &Path) -> Result<(), ConfigError> {
+        if path.exists() {
+            Self::load(path)?;
+        }
+        Ok(())
     }
 
     /// Write the config, creating parent directories.

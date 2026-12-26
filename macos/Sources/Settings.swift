@@ -58,20 +58,38 @@ final class SettingsModel: ObservableObject {
         if target == "clipboard" { return config.launcher.clipboard_hotkey }
         if target.hasPrefix("app:") { return config.apps.first { $0.bundle_id == String(target.dropFirst(4)) }?.shortcut }
         if target.hasPrefix("snap:") { return config.snap[String(target.dropFirst(5))] }
-        if let i = mouseIndex(target), config.mouse.buttons[i].action.hasPrefix("key:") {
-            return String(config.mouse.buttons[i].action.dropFirst(4))
+        if let k = mouseKey(target), let a = mouseAction(k.0, k.1), a.hasPrefix("key:") {
+            return String(a.dropFirst(4))
         }
         return nil
     }
 
-    /// "mouse:<i>" → i, for an existing mouse binding ("mouse:new" is the one being added).
-    func mouseIndex(_ target: String) -> Int? {
-        guard target.hasPrefix("mouse:"), let i = Int(target.dropFirst(6)), config.mouse.buttons.indices.contains(i) else { return nil }
-        return i
+    /// Mouse bindings are identified by button + trigger (unique), never by
+    /// row index: rows can go away while a recorder or an open panel waits.
+    static func mouseTarget(_ button: Int, _ trigger: String) -> String { "mouse:\(button):\(trigger)" }
+
+    /// "mouse:<button>:<trigger>" → (button, trigger).
+    func mouseKey(_ target: String) -> (Int, String)? {
+        let p = target.split(separator: ":")
+        guard p.count == 3, p[0] == "mouse", let b = Int(p[1]) else { return nil }
+        return (b, String(p[2]))
     }
 
-    func addMouseBinding(_ action: String) {
-        update { $0.mouse.buttons.append(MouseBinding(button: newButton, trigger: newTrigger, action: action)) }
+    func mouseAction(_ button: Int, _ trigger: String) -> String? {
+        config.mouse.buttons.first { $0.button == button && $0.trigger == trigger }?.action
+    }
+
+    /// Bind `action` to button + trigger, replacing any binding they already
+    /// have (in place); nil removes it.
+    func setMouse(_ button: Int, _ trigger: String, _ action: String?) {
+        update { c in
+            let same = { (m: MouseBinding) in m.button == button && m.trigger == trigger }
+            let at = c.mouse.buttons.firstIndex(where: same)
+            c.mouse.buttons.removeAll(where: same)
+            guard let action else { return }
+            let b = MouseBinding(button: button, trigger: trigger, action: action)
+            if let at, at <= c.mouse.buttons.count { c.mouse.buttons.insert(b, at: at) } else { c.mouse.buttons.append(b) }
+        }
     }
 
     func setBinding(_ target: String, _ s: String?) {
@@ -83,12 +101,9 @@ final class SettingsModel: ObservableObject {
                 if let i = c.apps.firstIndex(where: { $0.bundle_id == id }) { c.apps[i].shortcut = s }
             } else if target.hasPrefix("snap:") {
                 c.snap[String(target.dropFirst(5))] = s
-            } else if target == "mouse:new", let s {
-                c.mouse.buttons.append(MouseBinding(button: newButton, trigger: newTrigger, action: "key:" + s))
-            } else if let i = mouseIndex(target) {
-                if let s { c.mouse.buttons[i].action = "key:" + s } else { c.mouse.buttons.remove(at: i) }
             }
         }
+        if let k = mouseKey(target), let s { setMouse(k.0, k.1, "key:" + s) }
     }
 
     /// Other bindings already using `s`.
@@ -112,7 +127,8 @@ final class SettingsModel: ObservableObject {
             guard let self, let t = self.recording else { return e }
             if e.keyCode == 53 { self.stopRecording(); return nil }                // Esc: cancel
             if e.keyCode == 51 || e.keyCode == 117 {                             // ⌫: clear
-                if t.hasPrefix("app:") || t.hasPrefix("snap:") || self.mouseIndex(t) != nil { self.setBinding(t, nil) }
+                // (For mouse bindings ⌫ only cancels: Esc and Delete are under "Special key".)
+                if t.hasPrefix("app:") || t.hasPrefix("snap:") { self.setBinding(t, nil) }
                 self.stopRecording(); return nil
             }
             let mods = geckoMods(e.modifierFlags)
@@ -367,7 +383,8 @@ struct GeneralTab: View {
                     if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
                 }
             } else {
-                Button("Retry") { Core.keysRefresh(); model.refreshStatus(); model.onApplied?(model.config) }
+                // Also re-reads shortcuts.toml if it had errors.
+                Button("Retry") { Core.keysRefresh(); model.reload(); model.onApplied?(model.config) }
             }
         }
     }
@@ -635,6 +652,12 @@ struct ActionMenu: View {
     var body: some View {
         Menu {
             Button("Keyboard shortcut…") { pick("key:") }
+            // Esc and ⌫ control the recorder, so they're picked here instead.
+            Menu("Special key") {
+                ForEach(["escape", "delete", "forwarddelete", "return", "tab", "space"], id: \.self) { k in
+                    item("key:" + k)
+                }
+            }
             Divider()
             item("launcher")
             item("clipboard")
@@ -706,15 +729,15 @@ struct MouseTab: View {
 
     func triggerName(_ t: String) -> String { triggers.first { $0.0 == t }?.1 ?? t }
 
-    /// What an action menu pick does for row `i` (nil = the binding being added).
-    func pick(_ a: String, row i: Int?) {
-        let target = i.map { "mouse:\($0)" } ?? "mouse:new"
-        if a == "key:" { model.startRecording(target); return }
+    /// What an action menu pick does for button + trigger (an existing row or
+    /// the binding being added; either way it replaces what they had).
+    func pick(_ a: String, button: Int, trigger: String) {
+        if a == "key:" { model.startRecording(SettingsModel.mouseTarget(button, trigger)); return }
         if a == "app:" {
-            chooseApp { _, id, _ in pick("app:" + id, row: i) }
+            chooseApp { _, id, _ in model.setMouse(button, trigger, "app:" + id) }
             return
         }
-        if let i { model.update { $0.mouse.buttons[i].action = a } } else { model.addMouseBinding(a) }
+        model.setMouse(button, trigger, a)
     }
 
     var body: some View {
@@ -736,16 +759,20 @@ struct MouseTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                ForEach(Array(model.config.mouse.buttons.enumerated()), id: \.offset) { i, b in
+                ForEach(model.config.mouse.buttons, id: \.self) { b in
+                    let target = SettingsModel.mouseTarget(b.button, b.trigger)
                     LabeledContent {
                         HStack(spacing: 30) {
-                            Button { model.update { $0.mouse.buttons.remove(at: i) } } label: {
+                            Button {
+                                if model.recording == target { model.stopRecording() }
+                                model.setMouse(b.button, b.trigger, nil)
+                            } label: {
                                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                             }.buttonStyle(.borderless).help("Remove")
-                            if b.action.hasPrefix("key:") || model.recording == "mouse:\(i)" {
-                                Recorder(model: model, target: "mouse:\(i)")
+                            if model.recording == target {
+                                Recorder(model: model, target: target)
                             } else {
-                                ActionMenu(model: model, current: b.action) { pick($0, row: i) }
+                                ActionMenu(model: model, current: b.action) { pick($0, button: b.button, trigger: b.trigger) }
                             }
                         }
                     } label: {
@@ -765,12 +792,24 @@ struct MouseTab: View {
                     TrailingPicker(options: triggers, selection: $model.newTrigger)
                 } label: { HStack { MonoIcon(symbol: "hand.tap"); Text("Trigger") } }
                 LabeledContent {
-                    if model.recording == "mouse:new" {
-                        Recorder(model: model, target: "mouse:new")
+                    let target = SettingsModel.mouseTarget(model.newButton, model.newTrigger)
+                    if model.recording == target {
+                        Recorder(model: model, target: target)
                     } else {
-                        ActionMenu(model: model, current: nil) { pick($0, row: nil) }
+                        // Shows what this button + trigger already does: picking replaces it.
+                        ActionMenu(model: model, current: model.mouseAction(model.newButton, model.newTrigger)) {
+                            pick($0, button: model.newButton, trigger: model.newTrigger)
+                        }
                     }
                 } label: { HStack { MonoIcon(symbol: "plus"); Text("Action") } }
+            }
+            if let e = model.status?.config_error {
+                Section {
+                    HStack(alignment: .top) {
+                        MonoIcon(symbol: "exclamationmark")
+                        Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             if let n = model.status?.mouse_note {
                 Section {

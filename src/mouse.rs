@@ -54,8 +54,16 @@ fn default_wheel_lines() -> u32 {
     DEFAULT_WHEEL_LINES
 }
 
+/// A `[mouse]` section that didn't parse: kept verbatim so saving the
+/// config doesn't throw away what the user wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidMouse {
+    pub error: String,
+    pub raw: toml::Value,
+}
+
 /// `[mouse]` in `shortcuts.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MouseConfig {
     /// Flip the direction of mouse wheels (not trackpads or Magic Mouse).
     #[serde(default)]
@@ -71,6 +79,10 @@ pub struct MouseConfig {
     pub double_click_ms: u32,
     #[serde(default)]
     pub buttons: Vec<MouseBinding>,
+    /// Set when the section in the file was invalid; everything else is
+    /// then the defaults.
+    #[serde(skip)]
+    pub invalid: Option<InvalidMouse>,
 }
 
 impl Default for MouseConfig {
@@ -82,8 +94,26 @@ impl Default for MouseConfig {
             hold_ms: DEFAULT_HOLD_MS,
             double_click_ms: DEFAULT_DOUBLE_CLICK_MS,
             buttons: Vec::new(),
+            invalid: None,
         }
     }
+}
+
+/// Deserialize `[mouse]` without failing the whole config: a bad section
+/// gives the defaults plus [`MouseConfig::invalid`].
+pub(crate) fn lenient<'de, D: Deserializer<'de>>(d: D) -> Result<MouseConfig, D::Error> {
+    let raw = toml::Value::deserialize(d)?;
+    Ok(match raw.clone().try_into::<MouseConfig>() {
+        Ok(c) => c,
+        Err(e) => {
+            let error = e.to_string().trim().to_string();
+            log::warn!("[mouse] ignored, using defaults: {error}");
+            MouseConfig {
+                invalid: Some(InvalidMouse { error, raw }),
+                ..MouseConfig::default()
+            }
+        }
+    })
 }
 
 impl MouseConfig {
@@ -297,13 +327,29 @@ pub enum Verdict {
     Swallow,
 }
 
+/// Moving a pressed button this far (px) turns it into a plain drag
+/// (Mac Mouse Fix's drag threshold).
+pub const DRAG_THRESHOLD_PX: f64 = 7.0;
+
+/// Where, and with which modifier flags, a button went down.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Press {
+    pub x: f64,
+    pub y: f64,
+    pub flags: u64,
+}
+
 /// Side effects of an event or a timer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Run(MouseAction),
-    /// Post a plain click of this button: it was swallowed, but none of
-    /// its bound triggers happened.
-    Replay(u8),
+    /// Post a plain click of this button, where and as it was pressed: it
+    /// was swallowed, but none of its bound triggers happened.
+    Replay(u8, Press),
+    /// The pressed button is being dragged: post its real press (where it
+    /// was pressed), then the current drag event. The rest of the drag and
+    /// the release pass through.
+    PressThrough(u8, Press),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,12 +362,14 @@ struct ButtonBindings {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
     /// Pressed, no trigger decided yet.
-    Down { since: f64 },
+    Down { since: f64, press: Press },
     /// Released after one click; a second press within the window is a
     /// double-click (only used when a double-click is bound).
-    AwaitingSecond { until: f64 },
+    AwaitingSecond { until: f64, press: Press },
     /// An action fired on the press (or the hold timer): swallow the release.
     Fired,
+    /// Turned into a drag; its real press was posted, so the release passes.
+    Dragging,
 }
 
 /// The click / double-click / hold state machine for buttons 3 and up,
@@ -333,7 +381,8 @@ enum Phase {
 /// * double-click bound: click when the double-click window runs out
 ///
 /// Unbound buttons pass untouched. A bound button whose triggers didn't
-/// happen (e.g. a quick click on a hold-only button) is replayed as a click.
+/// happen (e.g. a quick click on a hold-only button) is replayed as a click,
+/// and one that is dragged before anything fired becomes a plain drag.
 #[derive(Debug, Clone)]
 pub struct ButtonProcessor {
     bindings: HashMap<u8, ButtonBindings>,
@@ -367,7 +416,13 @@ impl ButtonProcessor {
         self.bindings.contains_key(&button)
     }
 
-    pub fn down(&mut self, button: u8, now: f64, out: &mut Vec<Effect>) -> Verdict {
+    /// Forget every press in progress (the tap was disabled and may have
+    /// missed releases).
+    pub fn reset(&mut self) {
+        self.phases.clear();
+    }
+
+    pub fn down(&mut self, button: u8, now: f64, press: Press, out: &mut Vec<Effect>) -> Verdict {
         self.tick(now, out);
         let Some(b) = self.bindings.get(&button) else {
             return Verdict::Pass;
@@ -379,18 +434,37 @@ impl ButtonProcessor {
                 }
                 self.phases.insert(button, Phase::Fired);
             }
-            Some(_) => {} // a second press without a release: keep the cycle
-            None if b.hold.is_none() && b.double.is_none() => {
+            Some(Phase::Down { .. }) => {} // a second press without a release: keep the cycle
+            // `Fired`/`Dragging` with a new press: the release was missed.
+            _ if b.hold.is_none() && b.double.is_none() => {
                 if let Some(a) = &b.click {
                     out.push(Effect::Run(a.clone()));
                 }
                 self.phases.insert(button, Phase::Fired);
             }
-            None => {
-                self.phases.insert(button, Phase::Down { since: now });
+            _ => {
+                self.phases
+                    .insert(button, Phase::Down { since: now, press });
             }
         }
         Verdict::Swallow
+    }
+
+    /// The pressed `button` moved to (`x`, `y`). Past [`DRAG_THRESHOLD_PX`]
+    /// from where it was pressed, before any trigger fired, the cycle ends
+    /// and it becomes an ordinary drag: [`Effect::PressThrough`] and
+    /// `Swallow` (the tap re-posts this drag after the press). Every other
+    /// drag passes: dropping drags would freeze the cursor.
+    pub fn drag(&mut self, button: u8, now: f64, x: f64, y: f64, out: &mut Vec<Effect>) -> Verdict {
+        self.tick(now, out);
+        if let Some(Phase::Down { press, .. }) = self.phases.get(&button).copied()
+            && (x - press.x).hypot(y - press.y) >= DRAG_THRESHOLD_PX
+        {
+            out.push(Effect::PressThrough(button, press));
+            self.phases.insert(button, Phase::Dragging);
+            return Verdict::Swallow;
+        }
+        Verdict::Pass
     }
 
     pub fn up(&mut self, button: u8, now: f64, out: &mut Vec<Effect>) -> Verdict {
@@ -401,19 +475,24 @@ impl ButtonProcessor {
         match self.phases.get(&button).copied() {
             // A press we never saw (bindings changed while it was down).
             None | Some(Phase::AwaitingSecond { .. }) => return Verdict::Pass,
+            Some(Phase::Dragging) => {
+                self.phases.remove(&button);
+                return Verdict::Pass;
+            }
             Some(Phase::Fired) => {
                 self.phases.remove(&button);
             }
-            Some(Phase::Down { .. }) if b.double.is_some() => {
+            Some(Phase::Down { press, .. }) if b.double.is_some() => {
                 self.phases.insert(
                     button,
                     Phase::AwaitingSecond {
                         until: now + self.double_click,
+                        press,
                     },
                 );
             }
-            Some(Phase::Down { .. }) => {
-                out.push(click_or_replay(b, button));
+            Some(Phase::Down { press, .. }) => {
+                out.push(click_or_replay(b, button, press));
                 self.phases.remove(&button);
             }
         }
@@ -430,14 +509,14 @@ impl ButtonProcessor {
                 continue;
             };
             match self.phases[&button] {
-                Phase::Down { since } if now >= since + self.hold => {
+                Phase::Down { since, .. } if now >= since + self.hold => {
                     if let Some(a) = &b.hold {
                         out.push(Effect::Run(a.clone()));
                         self.phases.insert(button, Phase::Fired);
                     }
                 }
-                Phase::AwaitingSecond { until } if now >= until => {
-                    out.push(click_or_replay(b, button));
+                Phase::AwaitingSecond { until, press } if now >= until => {
+                    out.push(click_or_replay(b, button, press));
                     self.phases.remove(&button);
                 }
                 _ => {}
@@ -450,20 +529,20 @@ impl ButtonProcessor {
         self.phases
             .iter()
             .filter_map(|(button, phase)| match *phase {
-                Phase::Down { since } if self.bindings.get(button)?.hold.is_some() => {
+                Phase::Down { since, .. } if self.bindings.get(button)?.hold.is_some() => {
                     Some(since + self.hold)
                 }
-                Phase::AwaitingSecond { until } => Some(until),
+                Phase::AwaitingSecond { until, .. } => Some(until),
                 _ => None,
             })
             .min_by(f64::total_cmp)
     }
 }
 
-fn click_or_replay(b: &ButtonBindings, button: u8) -> Effect {
+fn click_or_replay(b: &ButtonBindings, button: u8, press: Press) -> Effect {
     match &b.click {
         Some(a) => Effect::Run(a.clone()),
-        None => Effect::Replay(button),
+        None => Effect::Replay(button, press),
     }
 }
 
@@ -492,11 +571,25 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     enum Ev {
+        /// Pressed at (0, 0) with no modifiers.
         Down(u8, f64),
+        DownAt(u8, f64, Press),
         Up(u8, f64),
+        Drag(u8, f64, f64, f64),
         Tick(f64),
+        Reset,
     }
     use Ev::*;
+
+    const ORIGIN: Press = Press {
+        x: 0.0,
+        y: 0.0,
+        flags: 0,
+    };
+
+    fn replay(button: u8) -> Effect {
+        Effect::Replay(button, ORIGIN)
+    }
 
     /// Feed events; returns each event's verdict (None for ticks) and every effect.
     fn feed(p: &mut ButtonProcessor, events: &[Ev]) -> (Vec<Option<Verdict>>, Vec<Effect>) {
@@ -504,10 +597,16 @@ mod tests {
         let verdicts = events
             .iter()
             .map(|e| match *e {
-                Down(b, t) => Some(p.down(b, t, &mut out)),
+                Down(b, t) => Some(p.down(b, t, ORIGIN, &mut out)),
+                DownAt(b, t, press) => Some(p.down(b, t, press, &mut out)),
                 Up(b, t) => Some(p.up(b, t, &mut out)),
+                Drag(b, t, x, y) => Some(p.drag(b, t, x, y, &mut out)),
                 Tick(t) => {
                     p.tick(t, &mut out);
+                    None
+                }
+                Reset => {
+                    p.reset();
                     None
                 }
             })
@@ -565,21 +664,21 @@ mod tests {
                 vec![hold],
                 vec![Down(4, 0.0), Up(4, 0.1)],
                 vec![S, S],
-                vec![Effect::Replay(4)],
+                vec![replay(4)],
             ),
             // Hold only, released just before the hold time: still a click.
             (
                 vec![hold],
                 vec![Down(4, 0.0), Up(4, 0.249)],
                 vec![S, S],
-                vec![Effect::Replay(4)],
+                vec![replay(4)],
             ),
             // Double only: a single click is replayed once the window runs out.
             (
                 vec![double],
                 vec![Down(4, 0.0), Up(4, 0.05), Tick(0.2), Tick(0.32)],
                 vec![S, S, None, None],
-                vec![Effect::Replay(4)],
+                vec![replay(4)],
             ),
             // Double only: two quick clicks fire on the second press.
             (
@@ -627,6 +726,76 @@ mod tests {
             ),
             // A release whose press was never seen passes.
             (vec![click], vec![Up(4, 0.0)], vec![P], vec![]),
+            // Hold only, dragged: small moves pass (the cursor must move), past
+            // the threshold the real press is posted and the rest passes;
+            // the hold never fires mid-drag.
+            (
+                vec![hold],
+                vec![
+                    Down(4, 0.0),
+                    Drag(4, 0.05, 3.0, 4.0),
+                    Drag(4, 0.1, 5.0, 5.0),
+                    Drag(4, 0.15, 9.0, 9.0),
+                    Tick(0.5),
+                    Up(4, 0.6),
+                ],
+                vec![S, P, S, P, None, P],
+                vec![Effect::PressThrough(4, ORIGIN)],
+            ),
+            // After the hold fired, dragging is just moving: nothing replayed.
+            (
+                vec![hold],
+                vec![Down(4, 0.0), Tick(0.3), Drag(4, 0.4, 50.0, 0.0), Up(4, 0.5)],
+                vec![S, None, P, S],
+                vec![run("snap:maximize")],
+            ),
+            // Click fired on press: a drag afterwards passes, release swallowed.
+            (
+                vec![click],
+                vec![Down(4, 0.0), Drag(4, 0.1, 40.0, 0.0), Up(4, 0.2)],
+                vec![S, P, S],
+                vec![run("key:cmd+[")],
+            ),
+            // Replays use where and with which modifiers the button went down.
+            (
+                vec![double],
+                vec![
+                    DownAt(
+                        4,
+                        0.0,
+                        Press {
+                            x: 100.0,
+                            y: 50.0,
+                            flags: 0x10_0000,
+                        },
+                    ),
+                    Up(4, 0.05),
+                    Tick(0.4),
+                ],
+                vec![S, S, None],
+                vec![Effect::Replay(
+                    4,
+                    Press {
+                        x: 100.0,
+                        y: 50.0,
+                        flags: 0x10_0000,
+                    },
+                )],
+            ),
+            // Tap disabled mid-press: the lost release can't fire a late hold.
+            (
+                vec![hold],
+                vec![Down(4, 0.0), Reset, Tick(1.0), Up(4, 1.1)],
+                vec![S, None, None, P],
+                vec![],
+            ),
+            // A missed release after a fired click doesn't eat the next press.
+            (
+                vec![click],
+                vec![Down(4, 0.0), Down(4, 1.0), Up(4, 1.1)],
+                vec![S, S, S],
+                vec![run("key:cmd+["), run("key:cmd+[")],
+            ),
         ];
         for (i, (bindings, events, verdicts, effects)) in cases.into_iter().enumerate() {
             let mut p = ButtonProcessor::new(&cfg(&bindings));
@@ -648,16 +817,16 @@ mod tests {
         let mut p = ButtonProcessor::new(&c);
         let near = |p: &ButtonProcessor, t: f64| (p.next_deadline().unwrap() - t).abs() < 1e-9;
         let mut out = Vec::new();
-        p.down(5, 10.0, &mut out);
+        p.down(5, 10.0, ORIGIN, &mut out);
         assert!(near(&p, 10.4));
-        p.down(3, 10.1, &mut out);
+        p.down(3, 10.1, ORIGIN, &mut out);
         p.up(3, 10.15, &mut out);
         assert!(near(&p, 10.4));
         p.tick(10.41, &mut out);
         assert_eq!(out, vec![run("clipboard")]);
         assert!(near(&p, 10.45));
         p.tick(10.46, &mut out);
-        assert_eq!(out, vec![run("clipboard"), Effect::Replay(3)]);
+        assert_eq!(out, vec![run("clipboard"), replay(3)]);
         // Two buttons at once keep separate cycles.
         assert_eq!(p.up(5, 10.5, &mut out), Verdict::Swallow);
         assert_eq!(p.next_deadline(), None);
@@ -671,7 +840,7 @@ mod tests {
         ]));
         let mut p2 = p.clone();
         let mut out = Vec::new();
-        p2.down(4, 0.0, &mut out);
+        p2.down(4, 0.0, ORIGIN, &mut out);
         assert_eq!(out, vec![run("launcher")]);
         assert!(p.is_bound(4) && !p.is_bound(5));
     }
@@ -807,9 +976,72 @@ action = "app:com.apple.Safari"
             "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"app:\"\n",
             "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"dance\"\n",
         ];
+        // Each is rejected, but only [mouse] falls back (see bad_mouse_section_only_resets_mouse).
         for b in bad {
-            assert!(KeysConfig::from_toml(b).is_err(), "{b}");
+            let c = KeysConfig::from_toml(b).unwrap();
+            assert!(c.mouse.invalid.is_some(), "{b}");
+            assert!(c.mouse.buttons.is_empty() && !c.mouse.wants_tap(), "{b}");
         }
+    }
+
+    #[test]
+    fn bad_mouse_section_only_resets_mouse() {
+        use crate::config::KeysConfig;
+        let text = "hyper_key = false\n[snap]\nmaximize = \"hyper+return\"\n\n[mouse]\nreverse_wheel = true\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"clik\"\naction = \"launcher\"\n";
+        let c = KeysConfig::from_toml(text).unwrap();
+        // The rest of the file still applies.
+        assert!(!c.hyper_key);
+        assert_eq!(c.snap.len(), 1);
+        // [mouse] falls back to the defaults, with a visible reason.
+        assert!(!c.mouse.reverse_wheel && c.mouse.buttons.is_empty());
+        let err = c.mouse_error().unwrap();
+        assert!(err.contains("[mouse]") && err.contains("clik"), "{err}");
+        // Saving writes the user's section back, not the defaults.
+        let saved = c.to_toml().unwrap();
+        assert!(
+            saved.contains("clik") && saved.contains("reverse_wheel = true"),
+            "{saved}"
+        );
+        assert_eq!(
+            KeysConfig::from_toml(&saved).unwrap().mouse.invalid,
+            c.mouse.invalid
+        );
+
+        // From Settings (JSON never carries the invalid section): untouched
+        // mouse settings keep it, edited ones replace it.
+        let mut from_ui: KeysConfig =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(from_ui.mouse.invalid.is_none());
+        from_ui.keep_invalid_mouse(&c);
+        assert!(from_ui.to_toml().unwrap().contains("clik"));
+        let mut edited: KeysConfig =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        edited.mouse.linear_wheel = true;
+        edited.keep_invalid_mouse(&c);
+        assert!(edited.mouse.invalid.is_none() && edited.mouse_error().is_none());
+        assert!(!edited.to_toml().unwrap().contains("clik"));
+    }
+
+    #[test]
+    fn unparseable_file_is_never_overwritten() {
+        use crate::config::KeysConfig;
+        let dir = std::env::temp_dir().join(format!("tb-mouse-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shortcuts.toml");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            KeysConfig::check_overwritable(&path).is_ok(),
+            "a missing file can be written"
+        );
+        std::fs::write(&path, "[mouse]\nreverse_wheel = tru\n").unwrap();
+        // A syntax error isn't a bad [mouse] section: the file doesn't parse at all.
+        assert!(KeysConfig::check_overwritable(&path).is_err());
+        std::fs::write(&path, "[mouse]\nreverse_wheel = \"yes\"\n").unwrap();
+        assert!(
+            KeysConfig::check_overwritable(&path).is_ok(),
+            "a bad [mouse] alone loads"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -212,9 +212,12 @@ A wheel tick is an event with `IsContinuous == 0`, no scroll phase and no moment
 place by an HID-level event tap (its own thread, separate from the keyboard tap). Buttons without a
 binding pass untouched. A bound button's click fires on press when it has only a click binding, on
 release when it also has a hold, and after the double-click window when it has a double-click; if none of
-its bound triggers happened (a quick click on a hold-only button) the click is replayed. The mouse tap
-pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`) or Gecko runs, and needs only
-Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
+its bound triggers happened (a quick click on a hold-only button) the click is replayed where and with the
+modifiers it was pressed. Moving a bound button 7 px before anything fired turns it into a normal drag
+(middle-drag panning keeps working). A mistake in `[mouse]` only resets the mouse settings (the error
+shows in Settings, and your section is written back as it was); a file that doesn't parse at all is never
+overwritten from Settings. The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
+checked every 3 s) or Gecko runs, and needs only Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
 `app:` / `launcher` directly instead.
 
 Clipboard history and usage counts live in `~/Library/Application Support/Tourbillon/` (images are kept

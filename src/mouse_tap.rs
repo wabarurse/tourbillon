@@ -3,7 +3,7 @@
 //!
 //! One active tap at the HID location (ahead of every app, like Mac Mouse
 //! Fix) on its own thread, separate from the keyboard tap so a slow mouse
-//! callback can never time out the hyper key. Masks `OtherMouseDown/Up`
+//! callback can never time out the hyper key. Masks `OtherMouseDown/Up/Dragged`
 //! (buttons 3+, left and right are never touched) and `ScrollWheel`.
 //!
 //! * Scroll: wheel ticks are edited in place (no allocation, no lock: the
@@ -11,32 +11,36 @@
 //! * Buttons: events of unbound buttons pass untouched. Bound ones go
 //!   through [`ButtonProcessor`]; its timers (hold, double-click window)
 //!   are a `CFRunLoopTimer` on the same thread, so there are no races.
+//!   Dragging a bound button before anything fired posts its real press
+//!   and lets the drag through. If the tap gets disabled, every press in
+//!   progress is forgotten (releases may have been missed).
 //!
 //! Needs only Accessibility (active taps and posting events).
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Instant;
 
 use block2::RcBlock;
 use log::{debug, info, warn};
 use objc2::MainThreadMarker;
 use objc2_core_foundation::{
-    CFAbsoluteTimeGetCurrent, CFMachPort, CFRetained, CFRunLoop, CFRunLoopTimer,
+    CFAbsoluteTimeGetCurrent, CFMachPort, CFRetained, CFRunLoop, CFRunLoopTimer, CGPoint,
     kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
+    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
 };
 
 use crate::config::AppHotkey;
 use crate::hotkeys::{self, SendRunLoop, event_mask};
 use crate::mouse::{
-    AxisDelta, ButtonProcessor, Effect, MouseAction, MouseConfig, Verdict, WheelRewrite, is_wheel,
-    key_flags,
+    AxisDelta, ButtonProcessor, Effect, MouseAction, MouseConfig, Press, Verdict, WheelRewrite,
+    is_wheel, key_flags,
 };
 use crate::spaces::{self, EVENT_MARKER};
 
@@ -71,9 +75,16 @@ struct Ctx {
     main_loop: CFRetained<CFRunLoop>,
 }
 
+/// Monotonic seconds (wall-clock steps from NTP must not fire a hold early
+/// or stretch the double-click window).
 fn now() -> f64 {
-    CFAbsoluteTimeGetCurrent()
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
+
+/// A timer firing this close to a deadline counts as on time (run loop
+/// timers may fire marginally early).
+const TIMER_SLACK: f64 = 0.002;
 
 /// Edit a wheel tick in place; anything else (trackpad, Magic Mouse,
 /// momentum) is left alone.
@@ -105,31 +116,46 @@ fn rewrite_scroll(e: &CGEvent, rw: WheelRewrite) {
     }
 }
 
-/// Post a plain click of `button` (3 = middle) where the cursor is, with
-/// the modifiers currently held.
-fn post_click(button: u8) {
-    let at = CGEvent::new(None)
+/// Mark an event as ours and post it. The session tap sits after our HID
+/// tap, so we never see it again.
+fn post_marked(e: &CGEvent) {
+    CGEvent::set_integer_value_field(Some(e), CGEventField::EventSourceUserData, EVENT_MARKER);
+    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(e));
+}
+
+fn cursor() -> CGPoint {
+    CGEvent::new(None)
         .map(|e| CGEvent::location(Some(&e)))
-        .unwrap_or_default();
-    let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+        .unwrap_or_default()
+}
+
+/// Post `ty` (down/up/moved) of `button` (3 = middle) at `at` with `flags`.
+fn post_button(ty: CGEventType, button: u8, at: CGPoint, flags: u64) {
     let number = u32::from(button.saturating_sub(1));
-    for ty in [CGEventType::OtherMouseDown, CGEventType::OtherMouseUp] {
-        if let Some(e) = CGEvent::new_mouse_event(None, ty, at, CGMouseButton(number)) {
+    if let Some(e) = CGEvent::new_mouse_event(None, ty, at, CGMouseButton(number)) {
+        if ty != CGEventType::MouseMoved {
             CGEvent::set_integer_value_field(
                 Some(&e),
                 CGEventField::MouseEventButtonNumber,
                 i64::from(number),
             );
             CGEvent::set_integer_value_field(Some(&e), CGEventField::MouseEventClickState, 1);
-            CGEvent::set_integer_value_field(
-                Some(&e),
-                CGEventField::EventSourceUserData,
-                EVENT_MARKER,
-            );
-            CGEvent::set_flags(Some(&e), CGEventFlags(flags.0));
-            // The session tap sits after our HID tap, so we never see it again.
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
         }
+        CGEvent::set_flags(Some(&e), CGEventFlags(flags));
+        post_marked(&e);
+    }
+}
+
+/// Post a plain click of `button` where and with the modifiers it was
+/// pressed, then put the cursor back if it has moved since.
+fn post_click(button: u8, press: Press) {
+    let back = cursor();
+    let at = CGPoint::new(press.x, press.y);
+    post_button(CGEventType::OtherMouseDown, button, at, press.flags);
+    post_button(CGEventType::OtherMouseUp, button, at, press.flags);
+    if (back.x - at.x).hypot(back.y - at.y) > 0.5 {
+        // A moved event rather than a warp: warping briefly freezes the mouse.
+        post_button(CGEventType::MouseMoved, button, back, press.flags);
     }
 }
 
@@ -157,7 +183,13 @@ fn run_effects(ctx: &Ctx, effects: Vec<Effect>, hide_if_frontmost: bool) {
     for effect in effects {
         debug!("mouse: {effect:?}");
         match effect {
-            Effect::Replay(button) => post_click(button),
+            Effect::Replay(button, press) => post_click(button, press),
+            Effect::PressThrough(button, press) => post_button(
+                CGEventType::OtherMouseDown,
+                button,
+                CGPoint::new(press.x, press.y),
+                press.flags,
+            ),
             // Keys are posted right here: cheap, and they keep their order.
             Effect::Run(MouseAction::Key(s)) => spaces::post_key(s.key_code, key_flags(s)),
             Effect::Run(action) => {
@@ -172,9 +204,11 @@ fn run_effects(ctx: &Ctx, effects: Vec<Effect>, hide_if_frontmost: bool) {
     }
 }
 
+/// Point the timer at `deadline` (monotonic seconds) or park it.
 fn schedule(ctx: &Ctx, deadline: Option<f64>) {
     if let Some(t) = &ctx.timer {
-        t.set_next_fire_date(deadline.unwrap_or_else(|| now() + IDLE));
+        let wait = deadline.map_or(IDLE, |d| (d - now()).max(0.001));
+        t.set_next_fire_date(CFAbsoluteTimeGetCurrent() + wait);
     }
 }
 
@@ -199,7 +233,7 @@ fn with_buttons(
 fn on_timer(ctx: &Ctx) {
     if ctx.active.load(Ordering::Relaxed) {
         with_buttons(ctx, |p, out| {
-            p.tick(now(), out);
+            p.tick(now() + TIMER_SLACK, out);
             Verdict::Pass
         });
     }
@@ -218,6 +252,12 @@ unsafe extern "C-unwind" fn tap_callback(
     if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
         if active {
             warn!("mouse tap was disabled ({}), re-enabling", ty.0);
+            // Releases may have been missed while it was off: forget every
+            // press so no hold fires late and no next press is eaten.
+            with_buttons(ctx, |p, _| {
+                p.reset();
+                Verdict::Pass
+            });
             if let Some(tap) = &ctx.tap {
                 CGEvent::tap_enable(tap, true);
             }
@@ -234,23 +274,43 @@ unsafe extern "C-unwind" fn tap_callback(
             rewrite_scroll(e, WheelRewrite::unpack(ctx.wheel.load(Ordering::Relaxed)));
             ev_ptr
         }
-        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+        CGEventType::OtherMouseDown
+        | CGEventType::OtherMouseUp
+        | CGEventType::OtherMouseDragged => {
             let number =
                 CGEvent::integer_value_field(Some(e), CGEventField::MouseEventButtonNumber);
             let Ok(button) = u8::try_from(number + 1) else {
                 return ev_ptr;
             };
-            let down = ty == CGEventType::OtherMouseDown;
             let t = now();
-            let verdict = with_buttons(ctx, |p, out| {
-                if down {
-                    p.down(button, t, out)
-                } else {
-                    p.up(button, t, out)
+            let at = CGEvent::location(Some(e));
+            let verdict = with_buttons(ctx, |p, out| match ty {
+                CGEventType::OtherMouseDown => {
+                    let flags = CGEvent::flags(Some(e)).0;
+                    p.down(
+                        button,
+                        t,
+                        Press {
+                            x: at.x,
+                            y: at.y,
+                            flags,
+                        },
+                        out,
+                    )
                 }
+                CGEventType::OtherMouseUp => p.up(button, t, out),
+                _ => p.drag(button, t, at.x, at.y, out),
             });
             match verdict {
                 Verdict::Pass => ev_ptr,
+                Verdict::Swallow if ty == CGEventType::OtherMouseDragged => {
+                    // The drag became real: its press was just posted, so
+                    // post this drag after it to keep the order.
+                    if let Some(copy) = CGEvent::new_copy(Some(e)) {
+                        post_marked(&copy);
+                    }
+                    std::ptr::null_mut()
+                }
                 Verdict::Swallow => std::ptr::null_mut(),
             }
         }
@@ -288,7 +348,7 @@ impl MouseDaemon {
         thread::Builder::new()
             .name("tourbillon-mouse-tap".into())
             .spawn(move || {
-                // Leaked on purpose: the callbacks may run until the thread ends.
+                // Freed below once the run loop (and so every callback) is done.
                 let ctx = Box::into_raw(Box::new(Ctx {
                     buttons: b,
                     wheel: w,
@@ -300,8 +360,13 @@ impl MouseDaemon {
                 let mask = event_mask(&[
                     CGEventType::OtherMouseDown,
                     CGEventType::OtherMouseUp,
+                    CGEventType::OtherMouseDragged,
                     CGEventType::ScrollWheel,
                 ]);
+                let fail = |ctx: *mut Ctx| {
+                    drop(unsafe { Box::from_raw(ctx) });
+                    let _ = ready_tx.send(None);
+                };
                 let tap = unsafe {
                     CGEvent::tap_create(
                         CGEventTapLocation::HIDEventTap,
@@ -313,19 +378,25 @@ impl MouseDaemon {
                     )
                 };
                 let Some(tap) = tap else {
-                    let _ = ready_tx.send(None);
-                    return;
+                    return fail(ctx);
                 };
                 let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
-                    let _ = ready_tx.send(None);
-                    return;
+                    CFMachPort::invalidate(&tap);
+                    return fail(ctx);
                 };
                 let ctx_ptr = ctx as *const Ctx;
                 let handler = RcBlock::new(move |_: *mut CFRunLoopTimer| {
                     on_timer(unsafe { &*ctx_ptr });
                 });
                 let timer = unsafe {
-                    CFRunLoopTimer::with_handler(None, now() + IDLE, IDLE, 0, 0, Some(&handler))
+                    CFRunLoopTimer::with_handler(
+                        None,
+                        CFAbsoluteTimeGetCurrent() + IDLE,
+                        IDLE,
+                        0,
+                        0,
+                        Some(&handler),
+                    )
                 };
                 let rl = CFRunLoop::current().expect("tap thread run loop");
                 let modes = unsafe { kCFRunLoopCommonModes };
@@ -338,13 +409,17 @@ impl MouseDaemon {
                     (*ctx).timer = timer.clone();
                 }
                 CGEvent::tap_enable(&tap, true);
-                let _ = ready_tx.send(Some(SendRunLoop(rl)));
+                let _ = ready_tx.send(Some(SendRunLoop(rl.clone())));
                 CFRunLoop::run();
                 CGEvent::tap_enable(&tap, false);
+                rl.remove_source(Some(&source), modes);
                 CFMachPort::invalidate(&tap);
                 if let Some(t) = &timer {
                     t.invalidate();
                 }
+                // Nothing can call back into ctx any more (same thread, tap
+                // and timer invalidated), so it and its retains go now.
+                drop(unsafe { Box::from_raw(ctx) });
                 info!("mouse tap stopped");
             })
             .expect("spawn mouse tap thread");

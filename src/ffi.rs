@@ -104,7 +104,10 @@ fn config_path() -> PathBuf {
 fn load_config(path: &std::path::Path) -> (KeysConfig, Option<String>) {
     if path.exists() {
         return match KeysConfig::load(path) {
-            Ok(c) => (c, None),
+            Ok(c) => {
+                let err = c.mouse_error();
+                (c, err)
+            }
             Err(e) => {
                 warn!("{e}");
                 (KeysConfig::default(), Some(e.to_string()))
@@ -213,11 +216,6 @@ impl State {
             Ok(d) => self.mouse = Some(d),
             Err(e) => self.mouse_note = Some(e.to_string()),
         }
-    }
-
-    /// Whether the mouse tap should run but doesn't (yet).
-    fn mouse_waiting(&self) -> bool {
-        !self.no_keys && self.config.mouse.wants_tap() && self.mouse.is_none()
     }
 
     /// Start, update or stop the keyboard tap to match the config and the
@@ -626,11 +624,14 @@ pub extern "C" fn tb_config_get() -> *mut c_char {
 pub unsafe extern "C" fn tb_config_set(j: *const c_char) -> *mut c_char {
     let j = unsafe { input(j) };
     let res = with_state(|s| -> Result<(), String> {
-        let cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        let mut cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        KeysConfig::check_overwritable(&s.config_path)
+            .map_err(|e| format!("Not saved: {e}. Fix the file, then click Retry in General."))?;
+        cfg.keep_invalid_mouse(&s.config);
         cfg.save(&s.config_path).map_err(|e| e.to_string())?;
         s.history.set_limit(cfg.clipboard.history);
+        s.config_error = cfg.mouse_error();
         s.config = cfg;
-        s.config_error = None;
         s.sync();
         Ok(())
     })
@@ -694,6 +695,13 @@ pub extern "C" fn tb_set_hotkey_callback(cb: Option<extern "C" fn(u32)>) {
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_keys_refresh() -> *mut c_char {
     let v = with_state(|s| {
+        // A broken file may have been fixed by hand since: read it again.
+        if s.config_error.is_some() {
+            let (config, error) = load_config(&s.config_path);
+            s.history.set_limit(config.clipboard.history);
+            s.config = config;
+            s.config_error = error;
+        }
         s.sync();
         s.status()
     })
@@ -702,7 +710,9 @@ pub extern "C" fn tb_keys_refresh() -> *mut c_char {
 }
 
 /// Re-check only the mouse tap (leaves the keyboard tap and a held hyper
-/// key alone). Returns status JSON.
+/// key alone); the app calls it every few seconds, since Mac Mouse Fix's
+/// helper starting or quitting posts no workspace notification. Cheap and
+/// a no-op when nothing changed. Returns status JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
     let v = with_state(|s| {
@@ -711,12 +721,6 @@ pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
     })
     .unwrap_or_default();
     out_json(&v)
-}
-
-/// `[mouse]` wants the tap but it isn't running (paused or no permission).
-#[unsafe(no_mangle)]
-pub extern "C" fn tb_mouse_waiting() -> bool {
-    with_state(|s| s.mouse_waiting()).unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
