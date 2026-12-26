@@ -14,6 +14,8 @@ final class SettingsModel: ObservableObject {
     /// Button and trigger of the mouse binding being added (Mouse tab).
     @Published var newButton = 4
     @Published var newTrigger = "click"
+    /// The button + trigger came from the capture field; cleared once bound.
+    @Published var captured = false
     var onApplied: ((KeysConfig) -> Void)?
     private var monitor: Any?
     /// The core's config generation `config` was loaded at; sent with every
@@ -108,6 +110,7 @@ final class SettingsModel: ObservableObject {
     /// Bind `action` to button + trigger, replacing any binding they already
     /// have (in place); nil removes it.
     func setMouse(_ button: Int, _ trigger: String, _ action: String?) {
+        if action != nil && button == newButton && trigger == newTrigger { captured = false }
         update { c in
             let same = { (m: MouseBinding) in m.button == button && m.trigger == trigger }
             let at = c.mouse.buttons.firstIndex(where: same)
@@ -781,8 +784,45 @@ struct MouseTab: View {
     /// defaults (and drop its bindings), so the controls are off until it's fixed.
     var locked: Bool { model.status?.mouse_config_error != nil }
 
+    /// Whether the mouse settings are doing anything right now, and why not.
+    /// Shows the tap's real state (`mouse_running` from the core).
+    @ViewBuilder var statusBanner: some View {
+        let s = model.status
+        let running = s?.mouse_running == true
+        if s?.mouse_wanted == true && !running {
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    MonoIcon(symbol: "pause.fill")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Mouse settings are paused").font(.system(size: 13, weight: .semibold))
+                        Text(s?.mouse_note ?? "The mouse tap isn't running.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    if s?.trusted != false { RetryButton(model: model) }
+                }
+            }
+        } else if running {
+            Section {
+                HStack { MonoIcon(symbol: "checkmark"); Text("Active: these settings apply now").font(.callout) }
+            }
+        }
+        if s?.trusted == false {
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    MonoIcon(symbol: "lock")
+                    Text("Tourbillon doesn't have Accessibility permission (this build may need it again after an update). Without it no mouse setting works.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Open Accessibility…") { openAccessibility() }
+                }
+            }
+        }
+    }
+
     var body: some View {
         Form {
+            statusBanner
             if let e = model.status?.mouse_config_error {
                 Section {
                     HStack(alignment: .top) {
@@ -841,9 +881,10 @@ struct MouseTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(locked)
-            Section("Add a binding") {
+            Section {
+                ButtonCaptureArea(model: model)
                 LabeledContent {
-                    TrailingPicker(options: (3...8).map { ($0, mouseButtonName($0)) }, selection: $model.newButton)
+                    TrailingPicker(options: buttonOptions, selection: $model.newButton)
                 } label: { HStack { MonoIcon(symbol: "computermouse"); Text("Button") } }
                 LabeledContent {
                     TrailingPicker(options: triggers, selection: $model.newTrigger)
@@ -858,7 +899,16 @@ struct MouseTab: View {
                             pick($0, button: model.newButton, trigger: model.newTrigger)
                         }
                     }
-                } label: { HStack { MonoIcon(symbol: "plus"); Text("Action") } }
+                } label: {
+                    HStack {
+                        MonoIcon(symbol: "plus")
+                        Text(model.captured ? "Action for \(mouseButtonName(model.newButton)) · \(triggerName(model.newTrigger))" : "Action")
+                            .fontWeight(model.captured ? .semibold : .regular)
+                    }
+                }
+            } header: { Text("Add a binding") } footer: {
+                Text("Hover the field and use the button the way you want to trigger it, or pick the button and trigger below. Left and right clicks stay normal clicks.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(locked)
             // Any other file error (the [mouse] one is shown above).
@@ -870,17 +920,131 @@ struct MouseTab: View {
                     }
                 }
             }
-            if let n = model.status?.mouse_note {
-                Section {
-                    HStack(alignment: .top) {
-                        MonoIcon(symbol: "exclamationmark")
-                        Text(n).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
             if let e = model.error { Text(e).foregroundStyle(.red).font(.callout) }
         }
         .formStyle(.grouped)
+    }
+
+    /// 3–8, plus a captured button outside that range.
+    var buttonOptions: [(Int, String)] {
+        var o = (3...8).map { ($0, mouseButtonName($0)) }
+        if !o.contains(where: { $0.0 == model.newButton }) { o.append((model.newButton, mouseButtonName(model.newButton))) }
+        return o
+    }
+}
+
+func openAccessibility() {
+    Core.requestAccessibility()
+    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
+}
+
+/// The "hover here and click a mouse button" field (Mac Mouse Fix's "+").
+/// It runs on the window's own events (otherMouseDown/Up on an NSView), so
+/// it works with the mouse tap paused or without Accessibility. While the
+/// pointer is over it the tap lets button presses through untouched
+/// (`tb_mouse_set_capturing`), so existing bindings don't fire. Only extra
+/// buttons (3 and up) are captured: left and right click stay normal UI
+/// clicks, and they can't be bound anyway.
+struct ButtonCaptureArea: View {
+    @ObservedObject var model: SettingsModel
+    @State private var hovering = false
+    var body: some View {
+        VStack(spacing: 3) {
+            Image(systemName: "computermouse").font(.system(size: 16, weight: .light))
+            Text(hovering ? "Click, double-click or hold a mouse button" : "Hover here and click a mouse button")
+                .font(.system(size: 12, weight: .medium))
+            Text("Middle, back, forward or any other extra button").font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 70)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(hovering ? 0.08 : 0.03)))
+        .overlay(RoundedRectangle(cornerRadius: 8)
+            .strokeBorder(Color.primary.opacity(hovering ? 0.55 : 0.18), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .overlay(ButtonCaptureField(onCapture: { button, trigger in
+            model.stopRecording()
+            model.newButton = button
+            model.newTrigger = trigger
+            model.captured = true
+        }, onHover: { hovering = $0 }))
+        .padding(.vertical, 2)
+    }
+}
+
+struct ButtonCaptureField: NSViewRepresentable {
+    var onCapture: (Int, String) -> Void
+    var onHover: (Bool) -> Void
+    func makeNSView(context: Context) -> ButtonCaptureNSView {
+        let v = ButtonCaptureNSView()
+        updateNSView(v, context: context)
+        return v
+    }
+    func updateNSView(_ v: ButtonCaptureNSView, context: Context) {
+        v.onCapture = onCapture
+        v.onHover = onHover
+    }
+    static func dismantleNSView(_ v: ButtonCaptureNSView, coordinator: ()) { v.stop() }
+}
+
+/// Transparent view on top of the capture field. The trigger logic is the
+/// core's (`CaptureDetector`, unit tested); this only forwards presses and
+/// asks again at the deadline it returns.
+final class ButtonCaptureNSView: NSView {
+    var onCapture: ((Int, String) -> Void)?
+    var onHover: ((Bool) -> Void)?
+    private var capturing = false
+    private var timer: Timer?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func mouseEntered(with event: NSEvent) { setCapturing(true) }
+    override func mouseExited(with event: NSEvent) { setCapturing(false) }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stop() }
+    }
+
+    func stop() { setCapturing(false) }
+
+    private func setCapturing(_ on: Bool) {
+        guard on != capturing else { return }
+        capturing = on
+        timer?.invalidate()
+        timer = nil
+        Core.mouseSetCapturing(on)   // also starts a fresh gesture
+        onHover?(on)
+    }
+
+    override func otherMouseDown(with event: NSEvent) { feed(0, event) }
+    override func otherMouseUp(with event: NSEvent) { feed(1, event) }
+    // Left/right clicks and drags are left alone (default handling).
+
+    private func feed(_ kind: UInt8, _ event: NSEvent) {
+        if !capturing { setCapturing(true) }   // shown under a resting pointer
+        let button = UInt8(clamping: event.buttonNumber + 1)
+        handle(Core.mouseCapture(kind: kind, button: button, now: event.timestamp))
+    }
+
+    private func handle(_ r: CaptureResult?) {
+        timer?.invalidate()
+        timer = nil
+        if let b = r?.button, let t = r?.trigger {
+            onCapture?(b, t)
+            return
+        }
+        guard let d = r?.deadline else { return }
+        // NSEvent timestamps and systemUptime share one clock.
+        let wait = max(0.001, d - ProcessInfo.processInfo.systemUptime)
+        let t = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
+            self?.handle(Core.mouseCapture(kind: 2, button: 0, now: ProcessInfo.processInfo.systemUptime))
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 }
 

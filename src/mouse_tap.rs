@@ -44,6 +44,11 @@ use crate::mouse::{
 };
 use crate::spaces::{self, EVENT_MARKER};
 
+/// Set while the pointer is over Settings' "click a mouse button here"
+/// field: button presses then reach the window as they are, so the field
+/// sees them and existing bindings don't fire.
+pub static CAPTURING: AtomicBool = AtomicBool::new(false);
+
 /// Fire date offset for the idle timer (~30 years): it only fires when a
 /// deadline is set.
 const IDLE: f64 = 1.0e9;
@@ -282,6 +287,13 @@ unsafe extern "C-unwind" fn tap_callback(
             let Ok(button) = u8::try_from(number + 1) else {
                 return ev_ptr;
             };
+            // Settings is capturing a button: new presses go to it untouched
+            // (no binding fires). Releases and drags still go through the
+            // processor so a press it already took finishes cleanly; for
+            // presses it never saw they pass anyway.
+            if ty == CGEventType::OtherMouseDown && CAPTURING.load(Ordering::Relaxed) {
+                return ev_ptr;
+            }
             let t = now();
             let at = CGEvent::location(Some(e));
             let verdict = with_buttons(ctx, |p, out| match ty {

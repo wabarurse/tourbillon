@@ -23,6 +23,7 @@ use crate::config::{ConfigStore, KeysConfig};
 use crate::gecko::GeckoConfig;
 use crate::hotkeys::{self, Daemon};
 use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
+use crate::mouse::{CaptureDetector, MouseConfig};
 use crate::mouse_tap::MouseDaemon;
 use crate::pasteboard::PasteboardItem;
 use crate::shortcuts::{CG_FLAG_COMMAND, Modifiers, Shortcut};
@@ -51,6 +52,8 @@ struct State {
     keys_note: Option<String>,
     mouse: Option<MouseDaemon>,
     mouse_note: Option<String>,
+    /// Settings' button-capture field.
+    capture: CaptureDetector,
     asked_trust: bool,
     no_keys: bool,
 }
@@ -191,9 +194,12 @@ impl State {
         let blocker = if !want {
             None
         } else if mac_mouse_fix_running() {
-            Some("Paused while Mac Mouse Fix is running. Quit it to use Tourbillon's mouse buttons and scrolling.".to_string())
+            Some("Paused: Mac Mouse Fix is running, so Tourbillon's mouse settings do nothing. Open Mac Mouse Fix and turn off “Enable Mac Mouse Fix” (closing its window doesn't stop it). Tourbillon takes over within a few seconds.".to_string())
         } else if gecko_running() {
-            Some("Paused while Gecko is running.".to_string())
+            Some(
+                "Paused: Gecko is running. Quit Gecko to use Tourbillon's mouse settings."
+                    .to_string(),
+            )
         } else if !self.trusted() {
             Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
         } else {
@@ -280,6 +286,7 @@ impl State {
             "gecko_running": gecko_running(),
             "hyper_remapped": self.remapped,
             "mouse_running": self.mouse.is_some(),
+            "mouse_wanted": !self.no_keys && self.store.config.mouse.wants_tap(),
             "mouse_note": self.mouse_note,
             "config_path": self.store.path.to_string_lossy(),
             "config_exists": self.store.path.exists(),
@@ -351,6 +358,7 @@ pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
         keys_note: None,
         mouse: None,
         mouse_note: None,
+        capture: CaptureDetector::new(&MouseConfig::default()),
         asked_trust: false,
         no_keys,
     };
@@ -720,6 +728,40 @@ pub extern "C" fn tb_keys_refresh() -> *mut c_char {
 /// key alone); the app calls it every few seconds, since Mac Mouse Fix's
 /// helper starting or quitting posts no workspace notification. Cheap and
 /// a no-op when nothing changed. Returns status JSON.
+/// The pointer entered (true) or left (false) Settings' button-capture
+/// field: while true the mouse tap lets presses through untouched, so
+/// existing bindings don't fire and the window sees the button.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_set_capturing(on: bool) {
+    crate::mouse_tap::CAPTURING.store(on, Ordering::Relaxed);
+    with_state(|s| s.capture = CaptureDetector::new(&s.store.config.mouse));
+}
+
+/// Feed the capture field: `kind` 0 = button down, 1 = up, 2 = timer tick;
+/// `button` 3 = middle; `now` in seconds (NSEvent timestamps / system
+/// uptime). Returns `{"button":4,"trigger":"click"}` once a gesture is
+/// recognised, else `{"deadline":<when to tick>}` or `{}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_capture(kind: u8, button: u8, now: f64) -> *mut c_char {
+    let v = with_state(|s| {
+        let c = &mut s.capture;
+        let done = match kind {
+            0 => c.down(button, now),
+            1 => c.up(button, now),
+            _ => c.tick(now),
+        };
+        match done {
+            Some((button, trigger)) => json!({"button": button, "trigger": trigger}),
+            None => match c.next_deadline() {
+                Some(d) => json!({"deadline": d}),
+                None => json!({}),
+            },
+        }
+    })
+    .unwrap_or_default();
+    out_json(&v)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
     let v = with_state(|s| {

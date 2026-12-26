@@ -39,6 +39,9 @@ bool tb_keys_running(void);
 void tb_keys_set_recording(bool on);
 bool tb_request_accessibility(void);
 char *tb_mouse_refresh(void);
+void tb_mouse_set_capturing(bool on);
+// kind: 0 down, 1 up, 2 tick; now in seconds (NSEvent timestamp base).
+char *tb_mouse_capture(uint8_t kind, uint8_t button, double now);
 
 // Performance monitor (thread-safe; sampling runs on a background thread).
 // needs: 1 temperatures, 2 extras (thermal, fans, load), 4 top processes,

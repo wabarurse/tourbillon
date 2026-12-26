@@ -37,6 +37,13 @@ struct ActionResult: Decodable {
     var message: String?
 }
 
+/// What the button-capture field recognised, or when to ask again.
+struct CaptureResult: Decodable {
+    var button: Int?
+    var trigger: String?
+    var deadline: Double?
+}
+
 struct KeysStatus: Decodable {
     var running: Bool
     var note: String?
@@ -44,6 +51,8 @@ struct KeysStatus: Decodable {
     var gecko_running: Bool
     var hyper_remapped: Bool
     var mouse_running: Bool?
+    /// [mouse] has something turned on (so the tap should run).
+    var mouse_wanted: Bool?
     var mouse_note: String?
     var config_path: String
     var config_exists: Bool
@@ -205,6 +214,12 @@ enum Core {
     static func setRecording(_ on: Bool) { tb_keys_set_recording(on) }
     @discardableResult
     static func mouseRefresh() -> KeysStatus? { decode(KeysStatus.self, tb_mouse_refresh()) }
+    /// The pointer is over the button-capture field: the tap lets presses through.
+    static func mouseSetCapturing(_ on: Bool) { tb_mouse_set_capturing(on) }
+    /// kind 0 down, 1 up, 2 tick; `now` in NSEvent timestamp seconds (system uptime).
+    static func mouseCapture(kind: UInt8, button: UInt8, now: TimeInterval) -> CaptureResult? {
+        decode(CaptureResult.self, tb_mouse_capture(kind, button, now))
+    }
     @discardableResult
     static func requestAccessibility() -> Bool { tb_request_accessibility() }
 

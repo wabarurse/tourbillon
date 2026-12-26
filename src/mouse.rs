@@ -543,6 +543,129 @@ impl ButtonProcessor {
     }
 }
 
+// ------------------------------------------------------------------ capture
+
+/// Settings' "click a mouse button here" field: works out which button and
+/// trigger the user just performed, with the same timings as the bindings
+/// (Mac Mouse Fix's "+" field). Times are in seconds.
+///
+/// * held past the hold time → `hold` (reported while still held)
+/// * released, then pressed again within the double-click window →
+///   `double_click` (reported on the second press)
+/// * released and the window runs out → `click`
+#[derive(Debug, Clone)]
+pub struct CaptureDetector {
+    hold: f64,
+    double_click: f64,
+    state: Capture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Capture {
+    Idle,
+    Down {
+        button: u8,
+        since: f64,
+    },
+    Released {
+        button: u8,
+        until: f64,
+    },
+    /// Reported (hold or double-click); waiting for the release.
+    Done {
+        button: u8,
+    },
+}
+
+impl CaptureDetector {
+    pub fn new(config: &MouseConfig) -> Self {
+        Self {
+            hold: f64::from(config.hold_ms) / 1000.0,
+            double_click: f64::from(config.double_click_ms) / 1000.0,
+            state: Capture::Idle,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = Capture::Idle;
+    }
+
+    /// A button went down. Returns a finished capture, if any.
+    pub fn down(&mut self, button: u8, now: f64) -> Option<(u8, Trigger)> {
+        if let Some(done) = self.tick(now) {
+            // The previous gesture ended before this press (the caller's
+            // timer was late): report it; this press is dropped.
+            self.state = Capture::Idle;
+            return Some(done);
+        }
+        match self.state {
+            Capture::Idle => {
+                self.state = Capture::Down { button, since: now };
+                None
+            }
+            Capture::Released { button: b, .. } if b == button => {
+                self.state = Capture::Done { button };
+                Some((button, Trigger::DoubleClick))
+            }
+            // Another button after a click: the click stands.
+            Capture::Released { button: b, .. } => {
+                self.state = Capture::Down { button, since: now };
+                Some((b, Trigger::Click))
+            }
+            // A second button while one is held: ignored.
+            Capture::Down { .. } | Capture::Done { .. } => None,
+        }
+    }
+
+    /// A button went up. Returns a finished capture, if any.
+    pub fn up(&mut self, button: u8, now: f64) -> Option<(u8, Trigger)> {
+        match self.state {
+            Capture::Down { button: b, since } if b == button => {
+                if now >= since + self.hold {
+                    // The timer was late: it was a hold.
+                    self.state = Capture::Idle;
+                    return Some((button, Trigger::Hold));
+                }
+                self.state = Capture::Released {
+                    button,
+                    until: now + self.double_click,
+                };
+                None
+            }
+            Capture::Done { button: b } if b == button => {
+                self.state = Capture::Idle;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Report what the passing of time decided (hold reached, double-click
+    /// window over).
+    pub fn tick(&mut self, now: f64) -> Option<(u8, Trigger)> {
+        match self.state {
+            Capture::Down { button, since } if now >= since + self.hold => {
+                self.state = Capture::Done { button };
+                Some((button, Trigger::Hold))
+            }
+            Capture::Released { button, until } if now >= until => {
+                self.state = Capture::Idle;
+                Some((button, Trigger::Click))
+            }
+            _ => None,
+        }
+    }
+
+    /// When [`Self::tick`] next has something to decide.
+    pub fn next_deadline(&self) -> Option<f64> {
+        match self.state {
+            Capture::Down { since, .. } => Some(since + self.hold),
+            Capture::Released { until, .. } => Some(until),
+            _ => None,
+        }
+    }
+}
+
 fn click_or_replay(b: &ButtonBindings, button: u8, press: Press) -> Effect {
     match &b.click {
         Some(a) => Effect::Run(a.clone()),
@@ -1282,6 +1405,79 @@ action = "app:com.apple.Safari"
             .collect();
         assert!(leftovers.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn capture_detects_the_trigger() {
+        use Trigger::*;
+        #[derive(Clone, Copy)]
+        enum C {
+            D(u8, f64),
+            U(u8, f64),
+            T(f64),
+        }
+        use C::*;
+        // (events, what each reports) with the default 250 ms hold / 260 ms window.
+        type Reports = Vec<Option<(u8, Trigger)>>;
+        let cases: Vec<(Vec<C>, Reports)> = vec![
+            // A click is reported once the double-click window is over.
+            (
+                vec![D(4, 0.0), U(4, 0.1), T(0.3), T(0.37)],
+                vec![None, None, None, Some((4, Click))],
+            ),
+            // Held past the hold time: hold, while still held; release says nothing.
+            (
+                vec![D(3, 0.0), T(0.2), T(0.25), U(3, 1.0)],
+                vec![None, None, Some((3, Hold)), None],
+            ),
+            // A late timer: released after the hold time is still a hold.
+            (vec![D(5, 0.0), U(5, 0.4)], vec![None, Some((5, Hold))]),
+            // Double-click: reported on the second press.
+            (
+                vec![D(4, 0.0), U(4, 0.08), D(4, 0.2), U(4, 0.25), T(1.0)],
+                vec![None, None, Some((4, DoubleClick)), None, None],
+            ),
+            // Second press too late: the first was a click.
+            (
+                vec![D(4, 0.0), U(4, 0.05), D(4, 0.5)],
+                vec![None, None, Some((4, Click))],
+            ),
+            // Another button right after a click: the click stands.
+            (
+                vec![D(4, 0.0), U(4, 0.05), D(5, 0.1)],
+                vec![None, None, Some((4, Click))],
+            ),
+            // A second button while one is held is ignored.
+            (
+                vec![D(4, 0.0), D(5, 0.05), U(5, 0.1), T(0.3)],
+                vec![None, None, None, Some((4, Hold))],
+            ),
+        ];
+        let cfg = MouseConfig::default();
+        for (i, (events, want)) in cases.into_iter().enumerate() {
+            let mut c = CaptureDetector::new(&cfg);
+            let got: Vec<_> = events
+                .iter()
+                .map(|e| match *e {
+                    D(b, t) => c.down(b, t),
+                    U(b, t) => c.up(b, t),
+                    T(t) => c.tick(t),
+                })
+                .collect();
+            assert_eq!(got, want, "case {i}");
+        }
+        // Deadlines follow the configured timings; reset forgets everything.
+        let mut c = CaptureDetector::new(&MouseConfig {
+            hold_ms: 400,
+            double_click_ms: 300,
+            ..MouseConfig::default()
+        });
+        c.down(4, 10.0);
+        assert!((c.next_deadline().unwrap() - 10.4).abs() < 1e-9);
+        c.up(4, 10.1);
+        assert!((c.next_deadline().unwrap() - 10.4).abs() < 1e-9);
+        c.reset();
+        assert_eq!((c.next_deadline(), c.tick(99.0)), (None, None));
     }
 
     #[test]
