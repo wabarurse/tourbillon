@@ -43,6 +43,8 @@ struct KeysStatus: Decodable {
     var trusted: Bool
     var gecko_running: Bool
     var hyper_remapped: Bool
+    var mouse_running: Bool?
+    var mouse_note: String?
     var config_path: String
     var config_exists: Bool
     var config_error: String?
@@ -86,6 +88,25 @@ struct PerfConfig: Codable, Equatable {
     static let defaults = PerfConfig(accent: false, extras: [])
 }
 
+/// One `[[mouse.buttons]]` entry. action: "key:cmd+[", "snap:left_half",
+/// "app:<bundle id>", "launcher" or "clipboard".
+struct MouseBinding: Codable, Equatable {
+    var button: Int
+    var trigger: String   // click | double_click | hold
+    var action: String
+}
+
+struct MouseConfig: Codable, Equatable {
+    var reverse_wheel: Bool
+    var linear_wheel: Bool
+    var wheel_lines: Int
+    var hold_ms: Int
+    var double_click_ms: Int
+    var buttons: [MouseBinding]
+    static let defaults = MouseConfig(reverse_wheel: false, linear_wheel: false, wheel_lines: 3,
+                                      hold_ms: 250, double_click_ms: 260, buttons: [])
+}
+
 struct KeysConfig: Codable, Equatable {
     var enabled: Bool
     var hyper_key: Bool
@@ -97,6 +118,7 @@ struct KeysConfig: Codable, Equatable {
     var launcher: LauncherConfig
     var clipboard: ClipboardConfig
     var perf: PerfConfig
+    var mouse: MouseConfig
 }
 
 enum Core {
@@ -161,6 +183,8 @@ enum Core {
     }
     /// mods: 1 ctrl, 2 opt, 4 shift, 8 cmd.
     static func makeShortcut(keyCode: UInt16, mods: UInt8) -> String? { take(tb_shortcut_make(keyCode, mods)) }
+    /// Any key (no modifier needed), for keys pressed by mouse buttons.
+    static func makeKey(keyCode: UInt16, mods: UInt8) -> String? { take(tb_key_make(keyCode, mods)) }
     static func parseShortcut(_ s: String) -> (UInt16, UInt8)? {
         guard let a = decode([Int].self, tb_shortcut_parse(s)), a.count == 2 else { return nil }
         return (UInt16(a[0]), UInt8(a[1]))
@@ -172,6 +196,9 @@ enum Core {
     static func keysStatus() -> KeysStatus? { decode(KeysStatus.self, tb_keys_status()) }
     static func keysRunning() -> Bool { tb_keys_running() }
     static func setRecording(_ on: Bool) { tb_keys_set_recording(on) }
+    @discardableResult
+    static func mouseRefresh() -> KeysStatus? { decode(KeysStatus.self, tb_mouse_refresh()) }
+    static func mouseWaiting() -> Bool { tb_mouse_waiting() }
     @discardableResult
     static func requestAccessibility() -> Bool { tb_request_accessibility() }
 

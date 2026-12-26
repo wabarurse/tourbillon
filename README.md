@@ -169,8 +169,8 @@ Snapping commands act on the window that was frontmost before the panel opened.
 
 **Settings** (⚙ in the notch band, ⌘, or `/settings`; double-clicking the app also opens it): General
 (browser, launcher/clipboard hotkeys, Caps Lock as ✦, launch at login), App Shortcuts,
-Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear), Performance
-(accent, extras, command-line tool). Everything is
+Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear), Mouse (wheel
+direction, linear scrolling, button bindings), Performance (accent, extras, command-line tool). Everything is
 stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in extra
 sections the daemon ignores:
 
@@ -191,6 +191,31 @@ ignore = ["com.1password.1password", "com.bitwarden.desktop"]
 accent = false              # one accent colour for ≥ 80 °C / ≥ 90 % load
 extras = []                 # thermal, fan, load, procs
 ```
+
+**Mouse** (the Mac Mouse Fix features, app only):
+
+```toml
+[mouse]
+reverse_wheel = false       # flip mouse wheels only; trackpads and Magic Mouse are untouched
+linear_wheel = false        # every notch scrolls exactly wheel_lines: no acceleration, no inertia
+wheel_lines = 3             # 3 lines = 30 px, like a slow notch in Mac Mouse Fix at medium speed
+hold_ms = 250               # Mac Mouse Fix's timings
+double_click_ms = 260
+
+[[mouse.buttons]]
+button = 4                  # 3 = middle, 4 = back, 5 = forward, up to 32 (left/right can't be bound)
+trigger = "click"           # click | double_click | hold
+action = "key:cmd+["        # key:<shortcut> | snap:<action> | app:<bundle id> | launcher | clipboard
+```
+
+A wheel tick is an event with `IsContinuous == 0`, no scroll phase and no momentum phase; it is edited in
+place by an HID-level event tap (its own thread, separate from the keyboard tap). Buttons without a
+binding pass untouched. A bound button's click fires on press when it has only a click binding, on
+release when it also has a hold, and after the double-click window when it has a double-click; if none of
+its bound triggers happened (a quick click on a hold-only button) the click is replayed. The mouse tap
+pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`) or Gecko runs, and needs only
+Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
+`app:` / `launcher` directly instead.
 
 Clipboard history and usage counts live in `~/Library/Application Support/Tourbillon/` (images are kept
 in memory only).

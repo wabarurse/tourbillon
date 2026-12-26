@@ -1,4 +1,4 @@
-// The Settings window: General, App Shortcuts, Snapping, Clipboard.
+// The Settings window: General, App Shortcuts, Snapping, Clipboard, Mouse, Performance.
 // Edits ~/.config/tourbillon/shortcuts.toml through the Rust core.
 import AppKit
 import ServiceManagement
@@ -11,6 +11,9 @@ final class SettingsModel: ObservableObject {
     @Published var recording: String?
     @Published var error: String?
     @Published var historyCount = 0
+    /// Button and trigger of the mouse binding being added (Mouse tab).
+    @Published var newButton = 4
+    @Published var newTrigger = "click"
     var onApplied: ((KeysConfig) -> Void)?
     private var monitor: Any?
 
@@ -19,7 +22,7 @@ final class SettingsModel: ObservableObject {
                                              snap: [:], apps: [], aliases: [],
                                              launcher: LauncherConfig(hotkey: "opt+space", clipboard_hotkey: "shift+cmd+v", browser: "", search_url: "https://www.google.com/search?q=%s", launch_at_login: false),
                                              clipboard: ClipboardConfig(history: 500, skip_concealed: true, ignore: []),
-                                             perf: .defaults)
+                                             perf: .defaults, mouse: .defaults)
         refreshStatus()
     }
 
@@ -55,7 +58,20 @@ final class SettingsModel: ObservableObject {
         if target == "clipboard" { return config.launcher.clipboard_hotkey }
         if target.hasPrefix("app:") { return config.apps.first { $0.bundle_id == String(target.dropFirst(4)) }?.shortcut }
         if target.hasPrefix("snap:") { return config.snap[String(target.dropFirst(5))] }
+        if let i = mouseIndex(target), config.mouse.buttons[i].action.hasPrefix("key:") {
+            return String(config.mouse.buttons[i].action.dropFirst(4))
+        }
         return nil
+    }
+
+    /// "mouse:<i>" → i, for an existing mouse binding ("mouse:new" is the one being added).
+    func mouseIndex(_ target: String) -> Int? {
+        guard target.hasPrefix("mouse:"), let i = Int(target.dropFirst(6)), config.mouse.buttons.indices.contains(i) else { return nil }
+        return i
+    }
+
+    func addMouseBinding(_ action: String) {
+        update { $0.mouse.buttons.append(MouseBinding(button: newButton, trigger: newTrigger, action: action)) }
     }
 
     func setBinding(_ target: String, _ s: String?) {
@@ -67,12 +83,18 @@ final class SettingsModel: ObservableObject {
                 if let i = c.apps.firstIndex(where: { $0.bundle_id == id }) { c.apps[i].shortcut = s }
             } else if target.hasPrefix("snap:") {
                 c.snap[String(target.dropFirst(5))] = s
+            } else if target == "mouse:new", let s {
+                c.mouse.buttons.append(MouseBinding(button: newButton, trigger: newTrigger, action: "key:" + s))
+            } else if let i = mouseIndex(target) {
+                if let s { c.mouse.buttons[i].action = "key:" + s } else { c.mouse.buttons.remove(at: i) }
             }
         }
     }
 
     /// Other bindings already using `s`.
     func conflicts(_ s: String, except target: String) -> [String] {
+        // Keys pressed by mouse buttons don't compete with global shortcuts.
+        if target.hasPrefix("mouse:") { return [] }
         var out: [String] = []
         if target != "launcher" && config.launcher.hotkey == s { out.append("Open launcher") }
         if target != "clipboard" && config.launcher.clipboard_hotkey == s { out.append("Clipboard history") }
@@ -90,11 +112,13 @@ final class SettingsModel: ObservableObject {
             guard let self, let t = self.recording else { return e }
             if e.keyCode == 53 { self.stopRecording(); return nil }                // Esc: cancel
             if e.keyCode == 51 || e.keyCode == 117 {                             // ⌫: clear
-                if t.hasPrefix("app:") || t.hasPrefix("snap:") { self.setBinding(t, nil) }
+                if t.hasPrefix("app:") || t.hasPrefix("snap:") || self.mouseIndex(t) != nil { self.setBinding(t, nil) }
                 self.stopRecording(); return nil
             }
             let mods = geckoMods(e.modifierFlags)
-            guard let s = Core.makeShortcut(keyCode: e.keyCode, mods: mods) else { NSSound.beep(); return nil }
+            let made = t.hasPrefix("mouse:") ? Core.makeKey(keyCode: e.keyCode, mods: mods)
+                                             : Core.makeShortcut(keyCode: e.keyCode, mods: mods)
+            guard let s = made else { NSSound.beep(); return nil }
             self.setBinding(t, s)
             self.stopRecording()
             return nil
@@ -601,10 +625,171 @@ enum CLITool {
     }
 }
 
+/// A menu of mouse-button actions in the trailing box style. `pick` gets an
+/// action string; "key:" means "record a key", "app:" means "choose an app".
+struct ActionMenu: View {
+    @ObservedObject var model: SettingsModel
+    var current: String?
+    var pick: (String) -> Void
+    let snaps = Core.snaps()
+    var body: some View {
+        Menu {
+            Button("Keyboard shortcut…") { pick("key:") }
+            Divider()
+            item("launcher")
+            item("clipboard")
+            Menu("Window") { ForEach(snaps, id: \.id) { r in item(r.id) } }
+            Menu("Open app") {
+                ForEach(model.config.apps) { a in item("app:" + a.bundle_id) }
+                if !model.config.apps.isEmpty { Divider() }
+                Button("Other app…") { pick("app:") }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(current.map { mouseActionTitle($0, snaps: snaps) } ?? "Choose…")
+                    .font(.system(size: 12)).lineLimit(1)
+                    .foregroundStyle(current == nil ? .secondary : .primary)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(width: Trailing.width, height: Trailing.height)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    func item(_ action: String) -> some View {
+        Button { pick(action) } label: {
+            if action == current { Label(mouseActionTitle(action, snaps: snaps), systemImage: "checkmark") }
+            else { Text(mouseActionTitle(action, snaps: snaps)) }
+        }
+    }
+}
+
+func mouseActionTitle(_ a: String, snaps: [SnapRow]) -> String {
+    if a == "launcher" { return "Open launcher" }
+    if a == "clipboard" { return "Clipboard history" }
+    if a.hasPrefix("snap:") { return snaps.first { $0.id == a }?.title ?? String(a.dropFirst(5)) }
+    if a.hasPrefix("app:") { return appName(bundleID: String(a.dropFirst(4))) }
+    if a.hasPrefix("key:") { return Core.glyphs(String(a.dropFirst(4))).joined() }
+    return a
+}
+
+func mouseButtonName(_ b: Int) -> String {
+    switch b {
+    case 3: return "Middle button"
+    case 4: return "Back button"
+    case 5: return "Forward button"
+    default: return "Button \(b)"
+    }
+}
+
+struct MouseTab: View {
+    @ObservedObject var model: SettingsModel
+    let triggers = [("click", "Click"), ("double_click", "Double-click"), ("hold", "Hold")]
+    var lineOptions: [(Int, String)] {
+        var o = [1, 2, 3, 4, 5, 6, 8, 10].map { ($0, $0 == 1 ? "1 line" : "\($0) lines") }
+        let n = model.config.mouse.wheel_lines
+        if !o.contains(where: { $0.0 == n }) { o.append((n, "\(n) lines")) }
+        return o
+    }
+
+    private func binding(_ k: WritableKeyPath<MouseConfig, Bool>) -> Binding<Bool> {
+        Binding(get: { model.config.mouse[keyPath: k] }, set: { v in model.update { $0.mouse[keyPath: k] = v } })
+    }
+
+    func triggerName(_ t: String) -> String { triggers.first { $0.0 == t }?.1 ?? t }
+
+    /// What an action menu pick does for row `i` (nil = the binding being added).
+    func pick(_ a: String, row i: Int?) {
+        let target = i.map { "mouse:\($0)" } ?? "mouse:new"
+        if a == "key:" { model.startRecording(target); return }
+        if a == "app:" {
+            chooseApp { _, id, _ in pick("app:" + id, row: i) }
+            return
+        }
+        if let i { model.update { $0.mouse.buttons[i].action = a } } else { model.addMouseBinding(a) }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: binding(\.reverse_wheel)) {
+                    HStack { MonoIcon(symbol: "arrow.up.arrow.down"); Text("Reverse scroll direction") }
+                }
+                Toggle(isOn: binding(\.linear_wheel)) {
+                    HStack { MonoIcon(symbol: "line.3.horizontal"); Text("Linear scrolling (no acceleration or smoothing)") }
+                }
+                LabeledContent {
+                    TrailingPicker(options: lineOptions,
+                                   selection: Binding(get: { model.config.mouse.wheel_lines }, set: { v in model.update { $0.mouse.wheel_lines = v } }))
+                } label: { HStack { MonoIcon(symbol: "arrow.down.to.line"); Text("Each notch scrolls") } }
+                .disabled(!model.config.mouse.linear_wheel)
+            } header: { Text("Scroll wheel") } footer: {
+                Text("Only notched mouse wheels. Trackpads and Magic Mouse keep their own scrolling.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                ForEach(Array(model.config.mouse.buttons.enumerated()), id: \.offset) { i, b in
+                    LabeledContent {
+                        HStack(spacing: 30) {
+                            Button { model.update { $0.mouse.buttons.remove(at: i) } } label: {
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                            }.buttonStyle(.borderless).help("Remove")
+                            if b.action.hasPrefix("key:") || model.recording == "mouse:\(i)" {
+                                Recorder(model: model, target: "mouse:\(i)")
+                            } else {
+                                ActionMenu(model: model, current: b.action) { pick($0, row: i) }
+                            }
+                        }
+                    } label: {
+                        HStack { MonoIcon(text: "\(b.button)"); Text("\(mouseButtonName(b.button)) · \(triggerName(b.trigger))") }
+                    }
+                }
+                if model.config.mouse.buttons.isEmpty { Text("No button bindings yet").foregroundStyle(.secondary) }
+            } header: { Text("Mouse buttons") } footer: {
+                Text("Other buttons and clicks work as usual. With a double-click binding, that button's single click waits \(model.config.mouse.double_click_ms) ms; holds fire after \(model.config.mouse.hold_ms) ms.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Add a binding") {
+                LabeledContent {
+                    TrailingPicker(options: (3...8).map { ($0, mouseButtonName($0)) }, selection: $model.newButton)
+                } label: { HStack { MonoIcon(symbol: "computermouse"); Text("Button") } }
+                LabeledContent {
+                    TrailingPicker(options: triggers, selection: $model.newTrigger)
+                } label: { HStack { MonoIcon(symbol: "hand.tap"); Text("Trigger") } }
+                LabeledContent {
+                    if model.recording == "mouse:new" {
+                        Recorder(model: model, target: "mouse:new")
+                    } else {
+                        ActionMenu(model: model, current: nil) { pick($0, row: nil) }
+                    }
+                } label: { HStack { MonoIcon(symbol: "plus"); Text("Action") } }
+            }
+            if let n = model.status?.mouse_note {
+                Section {
+                    HStack(alignment: .top) {
+                        MonoIcon(symbol: "exclamationmark")
+                        Text(n).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if let e = model.error { Text(e).foregroundStyle(.red).font(.callout) }
+        }
+        .formStyle(.grouped)
+    }
+}
+
 /// Monochrome tab switcher (the selected tab is an inverted pill).
 struct TabBar: View {
     @Binding var tab: String
-    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard"), ("perf", "Performance")]
+    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard"), ("mouse", "Mouse"), ("perf", "Performance")]
     var body: some View {
         HStack(spacing: 2) {
             ForEach(tabs, id: \.0) { t in
@@ -637,6 +822,7 @@ struct SettingsView: View {
                 case "apps": AppsTab(model: model)
                 case "snap": SnapTab(model: model)
                 case "clip": ClipboardTab(model: model)
+                case "mouse": MouseTab(model: model)
                 case "perf": PerfTab(model: model)
                 default: GeneralTab(model: model)
                 }

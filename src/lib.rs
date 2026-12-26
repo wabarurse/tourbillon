@@ -10,6 +10,8 @@ pub mod hotkeys;
 pub mod hyper;
 pub mod index;
 pub mod launcher;
+pub mod mouse;
+pub mod mouse_tap;
 pub mod pasteboard;
 pub mod perf;
 pub mod shortcuts;

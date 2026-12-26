@@ -49,8 +49,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timers.append(Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in Core.clipSave() })
         // Accessibility may be granted later: re-check while the tap isn't running.
         timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            guard let self, !noKeys, !Core.keysRunning() else { return }
-            if AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
+            guard let self, !noKeys else { return }
+            if !Core.keysRunning() {
+                if AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
+            } else if Core.mouseWaiting() {
+                // Mouse paused (e.g. Mac Mouse Fix was running): retry it alone,
+                // so a held hyper key is never reset.
+                Core.mouseRefresh()
+                self.settings.model.refreshStatus()
+            }
         })
         for t in timers { RunLoop.main.add(t, forMode: .common) }
 
@@ -58,7 +65,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
                 let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                if app?.bundleIdentifier == "app.gecko.Gecko" && !noKeys { self?.refreshKeys() }
+                guard !noKeys else { return }
+                if app?.bundleIdentifier == "app.gecko.Gecko" { self?.refreshKeys() }
+                if app?.bundleIdentifier == "com.nuebling.mac-mouse-fix.helper" {
+                    Core.mouseRefresh()
+                    self?.settings.model.refreshStatus()
+                }
             }
         }
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in

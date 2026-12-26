@@ -21,8 +21,9 @@ use crate::app::Actions;
 use crate::clipboard::{ClipHistory, Watcher, now_secs};
 use crate::config::KeysConfig;
 use crate::gecko::GeckoConfig;
-use crate::hotkeys::Daemon;
+use crate::hotkeys::{self, Daemon};
 use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
+use crate::mouse_tap::MouseDaemon;
 use crate::pasteboard::PasteboardItem;
 use crate::shortcuts::{CG_FLAG_COMMAND, Modifiers, Shortcut};
 use crate::snap::SnapAction;
@@ -49,6 +50,8 @@ struct State {
     daemon: Option<Daemon>,
     remapped: bool,
     keys_note: Option<String>,
+    mouse: Option<MouseDaemon>,
+    mouse_note: Option<String>,
     asked_trust: bool,
     no_keys: bool,
 }
@@ -118,11 +121,23 @@ fn load_config(path: &std::path::Path) -> (KeysConfig, Option<String>) {
     (KeysConfig::default(), None)
 }
 
-pub fn gecko_running() -> bool {
+fn app_running(bundle_id: &str) -> bool {
     !objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(
-        &objc2_foundation::NSString::from_str("app.gecko.Gecko"),
+        &objc2_foundation::NSString::from_str(bundle_id),
     )
     .is_empty()
+}
+
+pub fn gecko_running() -> bool {
+    app_running("app.gecko.Gecko")
+}
+
+/// Mac Mouse Fix's helper: the process that taps mouse events (its main
+/// app is only the settings window).
+pub const MAC_MOUSE_FIX_HELPER: &str = "com.nuebling.mac-mouse-fix.helper";
+
+pub fn mac_mouse_fix_running() -> bool {
+    app_running(MAC_MOUSE_FIX_HELPER)
 }
 
 fn extra_bindings(cfg: &KeysConfig) -> Vec<(Shortcut, u32)> {
@@ -149,6 +164,62 @@ fn fire_hotkey(id: u32) {
 }
 
 impl State {
+    fn sync(&mut self) {
+        self.sync_keys();
+        self.sync_mouse();
+    }
+
+    /// Accessibility, showing the system prompt the first time it's missing.
+    fn trusted(&mut self) -> bool {
+        if window::is_trusted() {
+            return true;
+        }
+        if !self.asked_trust {
+            self.asked_trust = true;
+            window::request_trust();
+        }
+        false
+    }
+
+    /// Start, update or stop the mouse tap to match `[mouse]` and the
+    /// environment. It pauses while Gecko or Mac Mouse Fix runs so the two
+    /// never rewrite the same events.
+    fn sync_mouse(&mut self) {
+        let want = !self.no_keys && self.config.mouse.wants_tap();
+        let blocker = if !want {
+            None
+        } else if mac_mouse_fix_running() {
+            Some("Paused while Mac Mouse Fix is running. Quit it to use Tourbillon's mouse buttons and scrolling.".to_string())
+        } else if gecko_running() {
+            Some("Paused while Gecko is running.".to_string())
+        } else if !self.trusted() {
+            Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
+        } else {
+            None
+        };
+        self.mouse_note = blocker;
+        if !want || self.mouse_note.is_some() {
+            if let Some(d) = self.mouse.take() {
+                d.stop();
+            }
+            return;
+        }
+        let hide = self.config.hide_if_frontmost;
+        if let Some(d) = self.mouse.as_mut() {
+            d.update(&self.config.mouse, hide);
+            return;
+        }
+        match MouseDaemon::start(self.config.mouse.clone(), hide) {
+            Ok(d) => self.mouse = Some(d),
+            Err(e) => self.mouse_note = Some(e.to_string()),
+        }
+    }
+
+    /// Whether the mouse tap should run but doesn't (yet).
+    fn mouse_waiting(&self) -> bool {
+        !self.no_keys && self.config.mouse.wants_tap() && self.mouse.is_none()
+    }
+
     /// Start, update or stop the keyboard tap to match the config and the
     /// environment (Gecko running, Accessibility).
     fn sync_keys(&mut self) {
@@ -159,11 +230,7 @@ impl State {
             Some("Keyboard features are off (enabled = false)".to_string())
         } else if gecko_running() {
             Some("Paused while Gecko is running. Quit Gecko to use Tourbillon's hyper key, app shortcuts and snapping.".to_string())
-        } else if !window::is_trusted() {
-            if !self.asked_trust {
-                self.asked_trust = true;
-                window::request_trust();
-            }
+        } else if !self.trusted() {
             Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
         } else {
             None
@@ -215,6 +282,8 @@ impl State {
             "trusted": window::is_trusted(),
             "gecko_running": gecko_running(),
             "hyper_remapped": self.remapped,
+            "mouse_running": self.mouse.is_some(),
+            "mouse_note": self.mouse_note,
             "config_path": self.config_path.to_string_lossy(),
             "config_exists": self.config_path.exists(),
             "config_error": self.config_error,
@@ -284,10 +353,14 @@ pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
         daemon: None,
         remapped: false,
         keys_note: None,
+        mouse: None,
+        mouse_note: None,
         asked_trust: false,
         no_keys,
     };
-    state.sync_keys();
+    // Launcher actions of mouse buttons need it even with the keyboard tap off.
+    hotkeys::set_external_callback(Box::new(fire_hotkey));
+    state.sync();
     let status = state.status();
     STATE.with(|s| *s.borrow_mut() = Some(state));
     out_json(&status)
@@ -299,6 +372,9 @@ pub extern "C" fn tb_shutdown() {
     with_state(|s| {
         if let Some(d) = s.daemon.take() {
             d.stop();
+        }
+        if let Some(m) = s.mouse.take() {
+            m.stop();
         }
         if s.remapped && !gecko_running() {
             let _ = hyper::set_caps_remap(false);
@@ -555,7 +631,7 @@ pub unsafe extern "C" fn tb_config_set(j: *const c_char) -> *mut c_char {
         s.history.set_limit(cfg.clipboard.history);
         s.config = cfg;
         s.config_error = None;
-        s.sync_keys();
+        s.sync();
         Ok(())
     })
     .unwrap_or_else(|| Err("not initialised".into()));
@@ -588,6 +664,13 @@ pub extern "C" fn tb_shortcut_make(key_code: u16, mods: u8) -> *mut c_char {
     }
 }
 
+/// Like [`tb_shortcut_make`] but any key is allowed (a mouse button can
+/// press a bare key like Escape).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_key_make(key_code: u16, mods: u8) -> *mut c_char {
+    out(Shortcut::new(key_code, Modifiers::from_bits(mods & 15)).to_string())
+}
+
 /// `[key_code, mods]` of a shortcut string, mods in Gecko's bits; `null` if invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_shortcut_parse(s: *const c_char) -> *mut c_char {
@@ -606,15 +689,34 @@ pub extern "C" fn tb_set_hotkey_callback(cb: Option<extern "C" fn(u32)>) {
     HOTKEY_CB.store(p, Ordering::SeqCst);
 }
 
-/// Re-check Gecko / Accessibility and start or stop the tap. Returns status JSON.
+/// Re-check Gecko / Mac Mouse Fix / Accessibility and start or stop both
+/// taps. Returns status JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_keys_refresh() -> *mut c_char {
     let v = with_state(|s| {
-        s.sync_keys();
+        s.sync();
         s.status()
     })
     .unwrap_or_default();
     out_json(&v)
+}
+
+/// Re-check only the mouse tap (leaves the keyboard tap and a held hyper
+/// key alone). Returns status JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
+    let v = with_state(|s| {
+        s.sync_mouse();
+        s.status()
+    })
+    .unwrap_or_default();
+    out_json(&v)
+}
+
+/// `[mouse]` wants the tap but it isn't running (paused or no permission).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_waiting() -> bool {
+    with_state(|s| s.mouse_waiting()).unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]

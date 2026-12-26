@@ -29,6 +29,7 @@ char *tb_config_set(const char *json);
 char *tb_shortcut_glyphs(const char *s);
 char *tb_shortcut_make(uint16_t key_code, uint8_t mods);
 char *tb_shortcut_parse(const char *s);
+char *tb_key_make(uint16_t key_code, uint8_t mods);
 
 void tb_set_hotkey_callback(void (*cb)(uint32_t));
 char *tb_keys_refresh(void);
@@ -36,6 +37,8 @@ char *tb_keys_status(void);
 bool tb_keys_running(void);
 void tb_keys_set_recording(bool on);
 bool tb_request_accessibility(void);
+char *tb_mouse_refresh(void);
+bool tb_mouse_waiting(void);
 
 // Performance monitor (thread-safe; sampling runs on a background thread).
 // needs: 1 temperatures, 2 extras (thermal, fans, load), 4 top processes,

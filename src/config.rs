@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::mouse::MouseConfig;
 use crate::shortcuts::Shortcut;
 use crate::snap::SnapAction;
 
@@ -92,6 +93,9 @@ pub struct KeysConfig {
     /// Performance monitor (the island's Performance panel).
     #[serde(default)]
     pub perf: PerfConfig,
+    /// Mouse buttons and scroll wheel (Tourbillon.app); see [`crate::mouse`].
+    #[serde(default)]
+    pub mouse: MouseConfig,
 }
 
 fn default_launcher_hotkey() -> Shortcut {
@@ -204,6 +208,7 @@ impl Default for KeysConfig {
             launcher: LauncherConfig::default(),
             clipboard: ClipboardConfig::default(),
             perf: PerfConfig::default(),
+            mouse: MouseConfig::default(),
         }
     }
 }
