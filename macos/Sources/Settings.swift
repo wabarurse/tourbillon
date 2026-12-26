@@ -42,7 +42,9 @@ final class SettingsModel: ObservableObject {
         guard c != config else { return }
         let r = Core.setConfig(c)
         if r.ok {
-            config = c
+            // The core may keep parts of the file as they are on disk (e.g. a
+            // hand-edited [mouse]): show what it actually saved.
+            config = Core.config() ?? c
             error = nil
             onApplied?(c)
         } else {

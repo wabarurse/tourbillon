@@ -278,6 +278,15 @@ pub enum ConfigError {
     Exists(PathBuf),
 }
 
+/// Why [`KeysConfig::prepare_save`] refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveRefused {
+    #[error("Not saved: invalid mouse settings ({0})")]
+    InvalidMouse(String),
+    #[error("Not saved: {0}. Fix the file, then click Retry in General.")]
+    Unparseable(ConfigError),
+}
+
 impl KeysConfig {
     /// `~/.config/tourbillon/shortcuts.toml`, honouring `$XDG_CONFIG_HOME`.
     pub fn default_path() -> PathBuf {
@@ -324,29 +333,49 @@ impl KeysConfig {
         })
     }
 
-    /// `self` came from the Settings window, which never sees an invalid
-    /// `[mouse]`. If the mouse settings weren't touched, keep `old`'s
-    /// invalid section so saving doesn't replace it with the defaults.
-    pub fn keep_invalid_mouse(&mut self, old: &KeysConfig) {
-        let Some(bad) = &old.mouse.invalid else {
-            return;
-        };
+    /// Check a config sent by the Settings window (`self`, based on the
+    /// in-memory `memory`) before it is written to `path`:
+    ///
+    /// * its `[mouse]` must be valid (a bad one would silently turn every
+    ///   mouse feature off and drop the bindings on the next save);
+    /// * a file that doesn't parse is never replaced (that would drop
+    ///   everything the user wrote);
+    /// * if the mouse settings weren't touched in this save, the file's
+    ///   `[mouse]` is kept as it is now: hand edits since the app read it
+    ///   survive, and so does an invalid section (written back verbatim).
+    pub fn prepare_save(mut self, memory: &KeysConfig, path: &Path) -> Result<Self, SaveRefused> {
+        if let Some(bad) = &self.mouse.invalid {
+            return Err(SaveRefused::InvalidMouse(bad.error.clone()));
+        }
+        if !path.exists() {
+            return Ok(self);
+        }
+        let disk = Self::load(path).map_err(SaveRefused::Unparseable)?;
         let untouched = MouseConfig {
             invalid: None,
-            ..old.mouse.clone()
+            ..memory.mouse.clone()
         };
         if self.mouse == untouched {
-            self.mouse.invalid = Some(bad.clone());
+            self.mouse = disk.mouse;
         }
+        Ok(self)
     }
 
-    /// Refuse to replace a file that doesn't parse (it would silently drop
-    /// everything the user wrote); a missing file is fine.
-    pub fn check_overwritable(path: &Path) -> Result<(), ConfigError> {
-        if path.exists() {
-            Self::load(path)?;
+    /// Re-read `path` into a running app's `current` config. Returns the new
+    /// config error. A file that doesn't parse leaves `current` alone (the
+    /// app keeps working as it was, e.g. caps stays as configured); a
+    /// missing file keeps it too.
+    pub fn reload(path: &Path, current: &mut KeysConfig) -> Option<String> {
+        if !path.exists() {
+            return None;
         }
-        Ok(())
+        match Self::load(path) {
+            Ok(c) => {
+                *current = c;
+                current.mouse_error()
+            }
+            Err(e) => Some(e.to_string()),
+        }
     }
 
     /// Write the config, creating parent directories.

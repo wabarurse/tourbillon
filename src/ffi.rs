@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::app::Actions;
 use crate::clipboard::{ClipHistory, Watcher, now_secs};
-use crate::config::KeysConfig;
+use crate::config::{KeysConfig, SaveRefused};
 use crate::gecko::GeckoConfig;
 use crate::hotkeys::{self, Daemon};
 use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
@@ -624,10 +624,16 @@ pub extern "C" fn tb_config_get() -> *mut c_char {
 pub unsafe extern "C" fn tb_config_set(j: *const c_char) -> *mut c_char {
     let j = unsafe { input(j) };
     let res = with_state(|s| -> Result<(), String> {
-        let mut cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
-        KeysConfig::check_overwritable(&s.config_path)
-            .map_err(|e| format!("Not saved: {e}. Fix the file, then click Retry in General."))?;
-        cfg.keep_invalid_mouse(&s.config);
+        let cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        let cfg = cfg
+            .prepare_save(&s.config, &s.config_path)
+            .inspect_err(|e| {
+                // Shows Retry in General, and makes Retry re-read the file.
+                if let SaveRefused::Unparseable(err) = e {
+                    s.config_error = Some(err.to_string());
+                }
+            })
+            .map_err(|e| e.to_string())?;
         cfg.save(&s.config_path).map_err(|e| e.to_string())?;
         s.history.set_limit(cfg.clipboard.history);
         s.config_error = cfg.mouse_error();
@@ -696,11 +702,10 @@ pub extern "C" fn tb_set_hotkey_callback(cb: Option<extern "C" fn(u32)>) {
 pub extern "C" fn tb_keys_refresh() -> *mut c_char {
     let v = with_state(|s| {
         // A broken file may have been fixed by hand since: read it again.
+        // Still broken: keep the settings the app runs with.
         if s.config_error.is_some() {
-            let (config, error) = load_config(&s.config_path);
-            s.history.set_limit(config.clipboard.history);
-            s.config = config;
-            s.config_error = error;
+            s.config_error = KeysConfig::reload(&s.config_path, &mut s.config);
+            s.history.set_limit(s.config.clipboard.history);
         }
         s.sync();
         s.status()

@@ -340,12 +340,16 @@ impl FromStr for Shortcut {
         if s.is_empty() {
             return Err(ShortcutParseError::Empty);
         }
-        // Split on '+', but allow the key itself to be "+" (e.g. "cmd++").
-        let (mods_part, key_part) = match s.strip_suffix("++") {
-            Some(rest) => (rest, "+"),
-            None => match s.rfind('+') {
-                Some(i) => (&s[..i], &s[i + 1..]),
-                None => ("", s),
+        // Split on '+', but allow the key itself to be "+" (e.g. "cmd++") or
+        // end in one ("keypad+", "cmd+keypad+").
+        let (mods_part, key_part) = match split_plus_key(s) {
+            Some(split) => split,
+            None => match s.strip_suffix("++") {
+                Some(rest) => (rest, "+"),
+                None => match s.rfind('+') {
+                    Some(i) => (&s[..i], &s[i + 1..]),
+                    None => ("", s),
+                },
             },
         };
         let mut modifiers = Modifiers::NONE;
@@ -367,6 +371,28 @@ impl FromStr for Shortcut {
             modifiers,
         })
     }
+}
+
+/// `(modifiers, key)` when `s` ends in a key name that itself ends in '+'
+/// (`keypad+`), which the plain split on the last '+' would cut apart.
+fn split_plus_key(s: &str) -> Option<(&str, &str)> {
+    KEY_NAMES
+        .iter()
+        .map(|(_, n)| *n)
+        .filter(|n| n.len() > 1 && n.ends_with('+'))
+        .find_map(|name| {
+            let at = s.len().checked_sub(name.len())?;
+            let key = s.get(at..)?;
+            if !key.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            let rest = &s[..at];
+            match rest.strip_suffix('+') {
+                Some(mods) => Some((mods, key)),
+                None if rest.is_empty() => Some(("", key)),
+                None => None,
+            }
+        })
 }
 
 impl Serialize for Shortcut {
@@ -411,6 +437,28 @@ mod tests {
             Modifiers::from_cg_flags(CG_FLAG_OPTION | CG_FLAG_FN | 0x0001_0000 | 0x20),
             Modifiers::OPTION
         );
+    }
+
+    #[test]
+    fn every_key_name_roundtrips() {
+        // Regression: "keypad+" (recordable for a mouse button) didn't parse.
+        for (code, name) in KEY_NAMES {
+            for mods in [
+                Modifiers::NONE,
+                Modifiers::COMMAND,
+                Modifiers::from_bits(7),
+                Modifiers::HYPER,
+            ] {
+                let sc = Shortcut::new(*code, mods);
+                let text = sc.to_string();
+                assert_eq!(text.parse::<Shortcut>(), Ok(sc), "{name}: {text}");
+            }
+        }
+        assert_eq!(
+            "cmd+KEYPAD+".parse::<Shortcut>(),
+            Ok(Shortcut::new(69, Modifiers::COMMAND))
+        );
+        assert!("cmdkeypad+".parse::<Shortcut>().is_err());
     }
 
     #[test]

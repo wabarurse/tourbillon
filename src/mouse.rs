@@ -1007,40 +1007,108 @@ action = "app:com.apple.Safari"
             c.mouse.invalid
         );
 
-        // From Settings (JSON never carries the invalid section): untouched
-        // mouse settings keep it, edited ones replace it.
-        let mut from_ui: KeysConfig =
+        // JSON (what Settings sends) never carries the invalid section.
+        let from_ui: KeysConfig =
             serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(from_ui.mouse.invalid.is_none());
-        from_ui.keep_invalid_mouse(&c);
-        assert!(from_ui.to_toml().unwrap().contains("clik"));
-        let mut edited: KeysConfig =
-            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        edited.mouse.linear_wheel = true;
-        edited.keep_invalid_mouse(&c);
-        assert!(edited.mouse.invalid.is_none() && edited.mouse_error().is_none());
-        assert!(!edited.to_toml().unwrap().contains("clik"));
     }
 
+    /// The Settings save flow against a real file (`prepare_save` + `save`)
+    /// and the app's re-read (`reload`).
     #[test]
-    fn unparseable_file_is_never_overwritten() {
-        use crate::config::KeysConfig;
-        let dir = std::env::temp_dir().join(format!("tb-mouse-test-{}", std::process::id()));
+    fn saving_and_reloading_keep_the_users_file() {
+        use crate::config::{KeysConfig, SaveRefused};
+        let dir = std::env::temp_dir().join(format!("tb-mouse-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shortcuts.toml");
+        let write = |t: &str| std::fs::write(&path, t).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        // What the Settings window sends: JSON of the in-memory config.
+        let ui = |c: &KeysConfig| -> KeysConfig {
+            serde_json::from_str(&serde_json::to_string(c).unwrap()).unwrap()
+        };
+        let save = |incoming: KeysConfig, memory: &KeysConfig| {
+            incoming
+                .prepare_save(memory, &path)
+                .inspect(|c| c.save(&path).unwrap())
+        };
+        let broken_mouse = "hyper_key = false\n[mouse]\nreverse_wheel = true\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"clik\"\naction = \"launcher\"\n";
+
+        // A missing file can be written.
         let _ = std::fs::remove_file(&path);
+        let memory = KeysConfig::default();
+        assert!(save(ui(&memory), &memory).is_ok());
+
+        // Invalid [mouse] on disk, mouse untouched in Settings: written back as is.
+        write(broken_mouse);
+        let memory = KeysConfig::load(&path).unwrap();
+        let mut other = ui(&memory);
+        other.clipboard.history = 100;
+        let saved = save(other, &memory).unwrap();
         assert!(
-            KeysConfig::check_overwritable(&path).is_ok(),
-            "a missing file can be written"
+            read().contains("clik") && saved.mouse_error().is_some(),
+            "{}",
+            read()
         );
-        std::fs::write(&path, "[mouse]\nreverse_wheel = tru\n").unwrap();
-        // A syntax error isn't a bad [mouse] section: the file doesn't parse at all.
-        assert!(KeysConfig::check_overwritable(&path).is_err());
-        std::fs::write(&path, "[mouse]\nreverse_wheel = \"yes\"\n").unwrap();
-        assert!(
-            KeysConfig::check_overwritable(&path).is_ok(),
-            "a bad [mouse] alone loads"
+        // Mouse edited in Settings: the edit replaces the broken section.
+        let mut edited = ui(&saved);
+        edited.mouse.linear_wheel = true;
+        let saved = save(edited, &saved).unwrap();
+        assert!(!read().contains("clik") && saved.mouse_error().is_none());
+
+        // [mouse] fixed by hand while the app had the broken one in memory:
+        // saving another setting keeps the hand fix, not the old section.
+        write(broken_mouse);
+        let memory = KeysConfig::load(&path).unwrap();
+        write("hyper_key = false\n[mouse]\nreverse_wheel = true\n");
+        let mut other = ui(&memory);
+        other.clipboard.history = 100;
+        let saved = save(other, &memory).unwrap();
+        assert!(saved.mouse.reverse_wheel && saved.mouse.invalid.is_none());
+        assert!(KeysConfig::load(&path).unwrap().mouse.reverse_wheel);
+
+        // Settings sending a [mouse] that doesn't parse is refused, file untouched.
+        let before = read();
+        let mut json = serde_json::to_value(&saved).unwrap();
+        json["mouse"]["buttons"] =
+            serde_json::json!([{"button": 4, "trigger": "click", "action": "key:bogus"}]);
+        let bad: KeysConfig = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            save(bad, &saved),
+            Err(SaveRefused::InvalidMouse(_))
+        ));
+        assert_eq!(read(), before);
+        // ...while a recorded keypad + (which didn't parse before) now saves.
+        json["mouse"]["buttons"][0]["action"] = serde_json::json!("key:keypad+");
+        let keypad: KeysConfig = serde_json::from_value(json).unwrap();
+        let saved = save(keypad, &saved).unwrap();
+        assert_eq!(saved.mouse.buttons.len(), 1);
+        assert_eq!(
+            KeysConfig::load(&path).unwrap().mouse.buttons,
+            saved.mouse.buttons
         );
+
+        // A file that doesn't parse at all is never replaced.
+        write("hyper_key = fals\n");
+        assert!(matches!(
+            save(ui(&saved), &saved),
+            Err(SaveRefused::Unparseable(_))
+        ));
+        assert_eq!(read(), "hyper_key = fals\n");
+
+        // Re-reading a broken file keeps the running settings (caps stays off).
+        let mut running = saved.clone();
+        assert!(!running.hyper_key);
+        assert!(KeysConfig::reload(&path, &mut running).is_some());
+        assert_eq!(running, saved);
+        // Fixed by hand: the re-read picks it up and clears the error.
+        write("hyper_key = true\n");
+        assert_eq!(KeysConfig::reload(&path, &mut running), None);
+        assert!(running.hyper_key);
+        // A deleted file keeps them too.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(KeysConfig::reload(&path, &mut running), None);
+        assert!(running.hyper_key);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
