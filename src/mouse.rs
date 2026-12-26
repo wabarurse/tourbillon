@@ -1039,7 +1039,7 @@ action = "app:com.apple.Safari"
     /// (tb_keys_refresh). A save is a patch of the file as it is on disk.
     #[test]
     fn settings_saves_are_patches_of_the_file() {
-        use crate::config::{ConfigStore, KeysConfig};
+        use crate::config::{AppHotkey, ConfigStore, KeysConfig};
         let dir = std::env::temp_dir().join(format!("tb-mouse-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shortcuts.toml");
@@ -1178,6 +1178,109 @@ action = "app:com.apple.Safari"
         write(&format!("hyper_key = false\n{app}"));
         assert!(store.reread_if_broken());
         assert_eq!((store.config.apps.len(), store.error.clone()), (1, None));
+
+        // Array edits never replace what the file has in the meantime.
+        let add_app = |w: &mut Window, id: &str| {
+            w.config.apps.push(AppHotkey {
+                name: id.into(),
+                bundle_id: id.into(),
+                path: None,
+                shortcut: None,
+            })
+        };
+        // a) Broken at startup (running on defaults), fixed by hand without
+        //    Retry, then an app is added: refused, nothing written, the store
+        //    switches to the file; adding again then keeps A and B.
+        write("hyper_key = fals\n");
+        let mut store = start();
+        let mut w = open(&store);
+        let fixed = "[[apps]]\nname = \"A\"\nbundle_id = \"a\"\n\n[[apps]]\nname = \"B\"\nbundle_id = \"b\"\n\n[clipboard]\nignore = [\"x.keep\"]\n";
+        write(fixed);
+        add_app(&mut w, "new");
+        let err = store.save(&w.config, w.generation).unwrap_err();
+        assert!(err.contains("reloaded from the file"), "{err}");
+        assert_eq!(read(), fixed);
+        assert_eq!(store.config.apps.len(), 2);
+        assert_eq!(store.error, None);
+        let mut w = open(&store);
+        add_app(&mut w, "new");
+        w.config.clipboard.ignore.push("y.new".into());
+        store.save(&w.config, w.generation).unwrap();
+        let d = disk();
+        let ids: Vec<&str> = d.apps.iter().map(|a| a.bundle_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "new"]);
+        assert_eq!(d.clipboard.ignore, ["x.keep", "y.new"]);
+        // b) Healthy app: a binding added by hand while it runs, then one
+        //    added in Settings: refused and reloaded, never dropped.
+        write("[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"launcher\"\n");
+        let mut store = start();
+        let mut w = open(&store);
+        write(
+            "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"launcher\"\n\n[[mouse.buttons]]\nbutton = 3\ntrigger = \"hold\"\naction = \"clipboard\"\n",
+        );
+        w.config.mouse.buttons.push(MouseBinding {
+            button: 5,
+            trigger: Trigger::Click,
+            action: MouseAction::Snap(SnapAction::Maximize),
+        });
+        assert!(store.save(&w.config, w.generation).is_err());
+        assert_eq!(disk().mouse.buttons.len(), 2);
+        let mut w = open(&store);
+        assert_eq!(w.config.mouse.buttons.len(), 2);
+        w.config.mouse.buttons.push(MouseBinding {
+            button: 5,
+            trigger: Trigger::Click,
+            action: MouseAction::Snap(SnapAction::Maximize),
+        });
+        store.save(&w.config, w.generation).unwrap();
+        assert_eq!(disk().mouse.buttons.len(), 3);
+        // An array changed only on disk (not in this save) is simply kept.
+        let mut w = open(&store);
+        let mut hand = disk();
+        hand.apps.push(AppHotkey {
+            name: "Zen".into(),
+            bundle_id: "app.zen".into(),
+            path: None,
+            shortcut: None,
+        });
+        hand.save(&path).unwrap();
+        w.config.hide_if_frontmost = true;
+        store.save(&w.config, w.generation).unwrap();
+        assert_eq!((disk().apps.len(), disk().mouse.buttons.len()), (1, 3));
+
+        // [mouse] breaks while running, then a mouse edit: refused, and the
+        // store takes the file's state, so the error (and Retry) shows and
+        // the Mouse tab locks.
+        write("[mouse]\nreverse_wheel = true\n");
+        let mut store = start();
+        let mut w = open(&store);
+        write(broken_mouse);
+        w.config.mouse.linear_wheel = true;
+        let gen_before = store.generation;
+        assert!(store.save(&w.config, w.generation).is_err());
+        assert!(
+            store
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("[mouse]"))
+        );
+        assert!(store.config.mouse.invalid.is_some() && store.generation > gen_before);
+        // Invalid [mouse], then the file is deleted and Retry: unlocked.
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.reread_if_broken(), "generation must change");
+        assert!(store.config.mouse.invalid.is_none() && store.error.is_none());
+        let mut w = open(&store);
+        w.config.mouse.linear_wheel = true;
+        store.save(&w.config, w.generation).unwrap();
+        assert!(disk().mouse.linear_wheel);
+
+        // Saves are atomic: no temporary file is left next to the config.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

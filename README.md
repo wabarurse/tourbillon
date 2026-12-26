@@ -219,7 +219,9 @@ mouse settings: the error shows in Settings, the Mouse controls are locked until
 section is written back as it was.
 
 Settings saves are patches: only what you changed is written, onto the file as it is on disk at that
-moment, so hand edits made while the app runs are never overwritten. A file that doesn't parse is never
+moment, so hand edits made while the app runs are never overwritten. If something you change was also
+changed in the file meanwhile (say an app added by hand), nothing is written and Settings reloads from the
+file so you can redo it. Saves are atomic (a temporary file renamed over the old one). A file that doesn't parse is never
 written (Retry re-reads it; until then the app keeps its current settings). The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
 checked every 3 s) or Gecko runs, and needs only Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
 `app:` / `launcher` directly instead.

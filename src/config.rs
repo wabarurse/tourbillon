@@ -286,8 +286,19 @@ pub enum SaveRefused {
     InvalidMouse(String),
     /// The change touches `[mouse]`, but the file's `[mouse]` is invalid:
     /// editing it from Settings would replace it with the defaults.
-    #[error("Not saved: fix [mouse] in the file first ({0}), then click Retry in General.")]
-    MouseLocked(String),
+    /// Carries the file as it is now, for the store to switch to.
+    #[error("Not saved: fix [mouse] in the file first ({error}), then click Retry.")]
+    MouseLocked {
+        error: String,
+        disk: Box<KeysConfig>,
+    },
+    /// A value this save changes was also changed in the file since the
+    /// window loaded it (e.g. an app added by hand). Nothing is written;
+    /// carries the file as it is now, for the store to switch to.
+    #[error(
+        "Not saved: the settings were reloaded from the file (it was edited meanwhile). Try again."
+    )]
+    Conflict(Box<KeysConfig>),
     #[error("Not saved: {0}. Fix the file, then click Retry in General.")]
     Unparseable(ConfigError),
     #[error("Not saved: {0}")]
@@ -329,13 +340,21 @@ impl ConfigStore {
                 "Not saved: the settings were reloaded from the file meanwhile. Try again.".into(),
             );
         }
-        let cfg = KeysConfig::patch_file(&self.config, incoming, &self.path)
-            .inspect_err(|e| {
-                if let SaveRefused::Unparseable(err) = e {
-                    self.error = Some(err.to_string());
+        let cfg = KeysConfig::patch_file(&self.config, incoming, &self.path).map_err(|e| {
+            match &e {
+                // Shows Retry, and makes Retry re-read the file.
+                SaveRefused::Unparseable(err) => self.error = Some(err.to_string()),
+                // Run with the file as it is now; the window reloads (new
+                // generation) and shows it, locked if [mouse] is invalid.
+                SaveRefused::Conflict(disk) | SaveRefused::MouseLocked { disk, .. } => {
+                    self.config = (**disk).clone();
+                    self.error = self.config.mouse_error();
+                    self.generation += 1;
                 }
-            })
-            .map_err(|e| e.to_string())?;
+                SaveRefused::InvalidMouse(_) | SaveRefused::Other(_) => {}
+            }
+            e.to_string()
+        })?;
         cfg.save(&self.path).map_err(|e| e.to_string())?;
         self.error = cfg.mouse_error();
         self.config = cfg;
@@ -388,6 +407,11 @@ fn json_diff(
         _ if old != new => out.push((path.clone(), Some(new.clone()))),
         _ => {}
     }
+}
+
+/// The value at `path`, if there is one.
+fn json_get<'a>(v: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
+    path.iter().try_fold(v, |at, k| at.get(k))
 }
 
 fn json_apply(target: &mut serde_json::Value, (path, value): &Change) {
@@ -504,9 +528,23 @@ impl KeysConfig {
             .iter()
             .any(|(p, _)| p.first().is_some_and(|k| k == "mouse"));
         if touches_mouse && let Some(bad) = &disk.mouse.invalid {
-            return Err(SaveRefused::MouseLocked(bad.error.clone()));
+            return Err(SaveRefused::MouseLocked {
+                error: bad.error.clone(),
+                disk: Box::new(disk.clone()),
+            });
         }
-        let mut patched = json(&disk)?;
+        let (base_json, disk_json, incoming_json) = (json(base)?, json(&disk)?, json(incoming)?);
+        // A value changed both here and in the file since the window loaded
+        // it: applying ours would silently drop the file's (a whole array,
+        // e.g. apps or mouse.buttons, is one value).
+        let conflict = changes.iter().any(|(p, _)| {
+            let on_disk = json_get(&disk_json, p);
+            on_disk != json_get(&base_json, p) && on_disk != json_get(&incoming_json, p)
+        });
+        if conflict {
+            return Err(SaveRefused::Conflict(Box::new(disk)));
+        }
+        let mut patched = disk_json;
         for change in &changes {
             json_apply(&mut patched, change);
         }
@@ -527,6 +565,8 @@ impl KeysConfig {
     /// missing file keeps it too.
     pub fn reload(path: &Path, current: &mut KeysConfig) -> Option<String> {
         if !path.exists() {
+            // No file, so no broken [mouse] either: unlock the mouse settings.
+            current.mouse.invalid = None;
             return None;
         }
         match Self::load(path) {
@@ -538,13 +578,26 @@ impl KeysConfig {
         }
     }
 
-    /// Write the config, creating parent directories.
+    /// Write the config, creating parent directories. Atomic: written to a
+    /// temporary file next to it, then renamed over it, so a crash or a full
+    /// disk never leaves half a file.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| ConfigError::Write(dir.to_path_buf(), e))?;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|e| ConfigError::Write(dir.to_path_buf(), e))?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+        let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::write(path, text).map_err(|e| ConfigError::Write(path.to_path_buf(), e))
+        written.map_err(|e| ConfigError::Write(path.to_path_buf(), e))
     }
 
     /// Every global binding. When two bindings share a shortcut the first one
