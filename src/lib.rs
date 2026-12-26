@@ -18,4 +18,5 @@ pub mod shortcuts;
 pub mod snap;
 pub mod spaces;
 pub mod system;
+pub mod system_actions;
 pub mod window;

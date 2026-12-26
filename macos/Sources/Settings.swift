@@ -11,11 +11,8 @@ final class SettingsModel: ObservableObject {
     @Published var recording: String?
     @Published var error: String?
     @Published var historyCount = 0
-    /// Button and trigger of the mouse binding being added (Mouse tab).
-    @Published var newButton = 4
-    @Published var newTrigger = "click"
-    /// The button + trigger came from the capture field; cleared once bound.
-    @Published var captured = false
+    /// A row the capture field added that has no action yet (Mouse tab).
+    @Published var pending: PendingBinding?
     var onApplied: ((KeysConfig) -> Void)?
     private var monitor: Any?
     /// The core's config generation `config` was loaded at; sent with every
@@ -110,7 +107,7 @@ final class SettingsModel: ObservableObject {
     /// Bind `action` to button + trigger, replacing any binding they already
     /// have (in place); nil removes it.
     func setMouse(_ button: Int, _ trigger: String, _ action: String?) {
-        if action != nil && button == newButton && trigger == newTrigger { captured = false }
+        if action != nil && pending == PendingBinding(button: button, trigger: trigger) { pending = nil }
         update { c in
             let same = { (m: MouseBinding) in m.button == button && m.trigger == trigger }
             let at = c.mouse.buttons.firstIndex(where: same)
@@ -558,20 +555,10 @@ struct PerfTab: View {
         ("procs", "Top processes (CPU)", "list.number", "libproc task times; root-owned processes are skipped without sudo"),
     ]
 
-    private func binding(_ k: WritableKeyPath<PerfConfig, Bool>) -> Binding<Bool> {
-        Binding(get: { model.config.perf[keyPath: k] }, set: { v in model.update { $0.perf[keyPath: k] = v } })
-    }
-
+    // Only the extras and the terminal tool; `perf.accent` still loads and
+    // keeps its value, it just isn't offered here.
     var body: some View {
         Form {
-            Section {
-                Toggle(isOn: binding(\.accent)) {
-                    HStack { MonoIcon(symbol: "flame"); Text("Accent for hot / high load (≥ 80 °C, ≥ 90 %)") }
-                }
-            } header: { Text("Performance panel") } footer: {
-                Text("Type /perf in the launcher to open the Performance panel. Samples once a second, only while the panel is open.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
             Section {
                 ForEach(extras, id: \.0) { e in
                     Toggle(isOn: Binding(get: { model.config.perf.extras.contains(e.0) }, set: { v in
@@ -600,10 +587,7 @@ struct PerfTab: View {
                 if let m = cliMessage {
                     Text(m).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
-            } header: { Text("Terminal") } footer: {
-                Text("Links the tool bundled in Tourbillon.app into ~/.local/bin (no admin rights needed). Ctrl-C quits it.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            } header: { Text("Terminal") }
         }
         .formStyle(.grouped)
     }
@@ -682,31 +666,91 @@ struct RetryButton: View {
     }
 }
 
-/// A menu of mouse-button actions in the trailing box style. `pick` gets an
-/// action string; "key:" means "record a key", "app:" means "choose an app".
+// MARK: - Mouse
+
+/// A row the capture field added before its action is chosen.
+struct PendingBinding: Equatable {
+    var button: Int
+    var trigger: String
+}
+
+/// One entry of a mouse action menu (the row dropdowns and the popup
+/// after a capture share it).
+indirect enum ActionEntry {
+    case action(String, String)          // action string, title
+    case submenu(String, [ActionEntry])
+    case divider
+    case recordKey                       // "key:" → record a shortcut
+    case chooseApp                       // "app:" → pick an app
+}
+
+let namedMouseActions: [String: String] = [
+    "default_click": "Middle click (default)",
+    "look_up": "Look Up & Quick Look", "smart_zoom": "Smart Zoom",
+    "mission_control": "Mission Control", "app_expose": "App Exposé",
+    "show_desktop": "Show Desktop", "launchpad": "Launchpad",
+    "back": "Back", "forward": "Forward",
+    "launcher": "Open launcher", "clipboard": "Clipboard history",
+    "drag_spaces": "Spaces & Mission Control", "drag_navigate": "Scroll & Navigate",
+    "scroll_desktop_launchpad": "Desktop & Launchpad", "scroll_zoom": "Zoom In or Out",
+    "scroll_spaces": "Switch Spaces", "scroll_volume": "Volume",
+]
+
+/// The actions a trigger can take (drag and scroll have their own).
+func mouseActionCatalog(trigger: String, button: Int, apps: [AppHotkey], snaps: [SnapRow]) -> [ActionEntry] {
+    let named = { (id: String) in ActionEntry.action(id, namedMouseActions[id] ?? id) }
+    switch trigger {
+    case "drag": return ["drag_spaces", "drag_navigate"].map(named)
+    case "scroll": return ["scroll_desktop_launchpad", "scroll_zoom", "scroll_spaces", "scroll_volume"].map(named)
+    default:
+        var e: [ActionEntry] = []
+        if button == 3 { e += [named("default_click"), .divider] }
+        e += ["look_up", "smart_zoom", "mission_control", "app_expose", "show_desktop", "launchpad"].map(named)
+        e += [.divider, named("back"), named("forward"), .divider, .recordKey]
+        e.append(.submenu("Special key", ["escape", "delete", "forwarddelete", "return", "tab", "space"].map { k in
+            .action("key:" + k, Core.glyphs(k).joined())
+        }))
+        e += [named("launcher"), named("clipboard")]
+        e.append(.submenu("Window", snaps.map { .action($0.id, $0.title) }))
+        e.append(.submenu("Open app", apps.map { .action("app:" + $0.bundle_id, $0.name) } + (apps.isEmpty ? [] : [.divider]) + [.chooseApp]))
+        return e
+    }
+}
+
+func mouseActionTitle(_ a: String, snaps: [SnapRow]) -> String {
+    if let t = namedMouseActions[a] { return t }
+    if a.hasPrefix("snap:") { return snaps.first { $0.id == a }?.title ?? String(a.dropFirst(5)) }
+    if a.hasPrefix("app:") { return appName(bundleID: String(a.dropFirst(4))) }
+    if a.hasPrefix("key:") { return Core.glyphs(String(a.dropFirst(4))).joined() }
+    return a
+}
+
+func mouseButtonName(_ b: Int) -> String { b == 3 ? "Middle Button" : "Button \(b)" }
+
+let mouseTriggerOrder = ["click", "drag", "scroll", "double_click", "hold"]
+
+func mouseTriggerName(_ t: String) -> String {
+    switch t {
+    case "click": return "Click"
+    case "drag": return "Click and Drag"
+    case "scroll": return "Click and Scroll"
+    case "double_click": return "Double Click"
+    case "hold": return "Hold"
+    default: return t
+    }
+}
+
+/// A row's action dropdown in the trailing box style.
 struct ActionMenu: View {
     @ObservedObject var model: SettingsModel
+    var button: Int
+    var trigger: String
     var current: String?
     var pick: (String) -> Void
     let snaps = Core.snaps()
     var body: some View {
         Menu {
-            Button("Keyboard shortcut…") { pick("key:") }
-            // Esc and ⌫ control the recorder, so they're picked here instead.
-            Menu("Special key") {
-                ForEach(["escape", "delete", "forwarddelete", "return", "tab", "space"], id: \.self) { k in
-                    item("key:" + k)
-                }
-            }
-            Divider()
-            item("launcher")
-            item("clipboard")
-            Menu("Window") { ForEach(snaps, id: \.id) { r in item(r.id) } }
-            Menu("Open app") {
-                ForEach(model.config.apps) { a in item("app:" + a.bundle_id) }
-                if !model.config.apps.isEmpty { Divider() }
-                Button("Other app…") { pick("app:") }
-            }
+            entries(mouseActionCatalog(trigger: trigger, button: button, apps: model.config.apps, snaps: snaps))
         } label: {
             HStack(spacing: 4) {
                 Text(current.map { mouseActionTitle($0, snaps: snaps) } ?? "Choose…")
@@ -716,7 +760,7 @@ struct ActionMenu: View {
                 Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 8)
-            .frame(width: Trailing.width, height: Trailing.height)
+            .frame(width: Trailing.width + 30, height: Trailing.height)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             .contentShape(Rectangle())
@@ -727,50 +771,80 @@ struct ActionMenu: View {
         .fixedSize()
     }
 
-    func item(_ action: String) -> some View {
-        Button { pick(action) } label: {
-            if action == current { Label(mouseActionTitle(action, snaps: snaps), systemImage: "checkmark") }
-            else { Text(mouseActionTitle(action, snaps: snaps)) }
-        }
+    func entries(_ list: [ActionEntry]) -> AnyView {
+        AnyView(ForEach(Array(list.enumerated()), id: \.offset) { _, e in
+            switch e {
+            case let .action(id, title):
+                Button { pick(id) } label: {
+                    if id == current { Label(title, systemImage: "checkmark") } else { Text(title) }
+                }
+            case let .submenu(title, sub):
+                Menu(title) { entries(sub) }
+            case .divider:
+                Divider()
+            case .recordKey:
+                Button("Keyboard shortcut…") { pick("key:") }
+            case .chooseApp:
+                Button("Other app…") { pick("app:") }
+            }
+        })
     }
 }
 
-func mouseActionTitle(_ a: String, snaps: [SnapRow]) -> String {
-    if a == "launcher" { return "Open launcher" }
-    if a == "clipboard" { return "Clipboard history" }
-    if a.hasPrefix("snap:") { return snaps.first { $0.id == a }?.title ?? String(a.dropFirst(5)) }
-    if a.hasPrefix("app:") { return appName(bundleID: String(a.dropFirst(4))) }
-    if a.hasPrefix("key:") { return Core.glyphs(String(a.dropFirst(4))).joined() }
-    return a
-}
+/// The same menu as an NSMenu at the pointer: opened right after a capture.
+final class ActionMenuPopup: NSObject {
+    private let pick: (String) -> Void
+    private init(_ pick: @escaping (String) -> Void) { self.pick = pick }
 
-func mouseButtonName(_ b: Int) -> String {
-    switch b {
-    case 3: return "Middle button"
-    case 4: return "Back button"
-    case 5: return "Forward button"
-    default: return "Button \(b)"
+    static func show(_ entries: [ActionEntry], pick: @escaping (String) -> Void) {
+        let handler = ActionMenuPopup(pick)
+        let menu = handler.build(entries)
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)   // returns when it closes
+        withExtendedLifetime(handler) {}
+    }
+
+    private func build(_ entries: [ActionEntry]) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for e in entries {
+            switch e {
+            case let .action(id, title): menu.addItem(item(title, id))
+            case let .submenu(title, sub):
+                let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                i.submenu = build(sub)
+                menu.addItem(i)
+            case .divider: menu.addItem(.separator())
+            case .recordKey: menu.addItem(item("Keyboard shortcut…", "key:"))
+            case .chooseApp: menu.addItem(item("Other app…", "app:"))
+            }
+        }
+        return menu
+    }
+
+    private func item(_ title: String, _ id: String) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: #selector(fire(_:)), keyEquivalent: "")
+        i.target = self
+        i.representedObject = id
+        return i
+    }
+
+    @objc private func fire(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { pick(id) }
     }
 }
 
 struct MouseTab: View {
     @ObservedObject var model: SettingsModel
-    let triggers = [("click", "Click"), ("double_click", "Double-click"), ("hold", "Hold")]
-    var lineOptions: [(Int, String)] {
-        var o = [1, 2, 3, 4, 5, 6, 8, 10].map { ($0, $0 == 1 ? "1 line" : "\($0) lines") }
-        let n = model.config.mouse.wheel_lines
-        if !o.contains(where: { $0.0 == n }) { o.append((n, "\(n) lines")) }
-        return o
-    }
+    let snaps = Core.snaps()
 
     private func binding(_ k: WritableKeyPath<MouseConfig, Bool>) -> Binding<Bool> {
         Binding(get: { model.config.mouse[keyPath: k] }, set: { v in model.update { $0.mouse[keyPath: k] = v } })
     }
 
-    func triggerName(_ t: String) -> String { triggers.first { $0.0 == t }?.1 ?? t }
+    /// The file's [mouse] is invalid: editing here would replace it.
+    var locked: Bool { model.status?.mouse_config_error != nil }
 
-    /// What an action menu pick does for button + trigger (an existing row or
-    /// the binding being added; either way it replaces what they had).
+    /// What an action pick does for button + trigger (replaces what it had).
     func pick(_ a: String, button: Int, trigger: String) {
         if a == "key:" { model.startRecording(SettingsModel.mouseTarget(button, trigger)); return }
         if a == "app:" {
@@ -780,156 +854,114 @@ struct MouseTab: View {
         model.setMouse(button, trigger, a)
     }
 
-    /// The file's [mouse] is invalid: editing here would replace it with the
-    /// defaults (and drop its bindings), so the controls are off until it's fixed.
-    var locked: Bool { model.status?.mouse_config_error != nil }
+    /// A gesture was captured: add its row (unless it exists) and open its menu.
+    func captured(button: Int, trigger: String) {
+        guard !locked else { return }
+        model.stopRecording()
+        let current = model.mouseAction(button, trigger)
+        if current == nil { model.pending = PendingBinding(button: button, trigger: trigger) }
+        let entries = mouseActionCatalog(trigger: trigger, button: button, apps: model.config.apps, snaps: snaps)
+        ActionMenuPopup.show(entries) { pick($0, button: button, trigger: trigger) }
+    }
 
-    /// Whether the mouse settings are doing anything right now, and why not.
-    /// Shows the tap's real state (`mouse_running` from the core).
-    @ViewBuilder var statusBanner: some View {
+    /// Rows per button: the bindings plus a pending capture.
+    var groups: [(Int, [(String, String?)])] {
+        var by: [Int: [(String, String?)]] = [:]
+        for b in model.config.mouse.buttons where !(by[b.button]?.contains { $0.0 == b.trigger } ?? false) {
+            by[b.button, default: []].append((b.trigger, b.action))
+        }
+        if let p = model.pending, !(by[p.button]?.contains { $0.0 == p.trigger } ?? false) {
+            by[p.button, default: []].append((p.trigger, nil))
+        }
+        let rank = { (t: String) in mouseTriggerOrder.firstIndex(of: t) ?? 99 }
+        return by.keys.sorted().map { b in (b, by[b]!.sorted { rank($0.0) < rank($1.0) }) }
+    }
+
+    /// Shown only when something is wrong.
+    @ViewBuilder var problems: some View {
         let s = model.status
-        let running = s?.mouse_running == true
-        if s?.mouse_wanted == true && !running {
+        if s?.mouse_wanted == true && s?.mouse_running != true, let note = s?.mouse_note {
             Section {
                 HStack(alignment: .top, spacing: 10) {
                     MonoIcon(symbol: "pause.fill")
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Mouse settings are paused").font(.system(size: 13, weight: .semibold))
-                        Text(s?.mouse_note ?? "The mouse tap isn't running.")
-                            .font(.callout).fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text(note).font(.callout).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     if s?.trusted != false { RetryButton(model: model) }
                 }
             }
-        } else if running {
-            Section {
-                HStack { MonoIcon(symbol: "checkmark"); Text("Active: these settings apply now").font(.callout) }
-            }
         }
         if s?.trusted == false {
             Section {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(spacing: 10) {
                     MonoIcon(symbol: "lock")
-                    Text("Tourbillon doesn't have Accessibility permission (this build may need it again after an update). Without it no mouse setting works.")
-                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text("Needs Accessibility permission.").font(.callout)
                     Spacer()
                     Button("Open Accessibility…") { openAccessibility() }
                 }
             }
         }
+        if let e = s?.mouse_config_error {
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    MonoIcon(symbol: "exclamationmark")
+                    Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    RetryButton(model: model)
+                }
+            }
+        }
+        if let e = model.error {
+            Section { Text(e).foregroundStyle(.red).font(.callout) }
+        }
     }
 
     var body: some View {
         Form {
-            statusBanner
-            if let e = model.status?.mouse_config_error {
-                Section {
-                    HStack(alignment: .top) {
-                        MonoIcon(symbol: "exclamationmark")
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                            Text("Fix [mouse] in \(model.status?.config_path ?? "shortcuts.toml"), then click Retry. Until then these settings can't be changed here.")
-                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        RetryButton(model: model)
-                    }
-                }
-            }
+            problems
             Section {
                 Toggle(isOn: binding(\.reverse_wheel)) {
                     HStack { MonoIcon(symbol: "arrow.up.arrow.down"); Text("Reverse scroll direction") }
                 }
                 Toggle(isOn: binding(\.linear_wheel)) {
-                    HStack { MonoIcon(symbol: "line.3.horizontal"); Text("Linear scrolling (no acceleration or smoothing)") }
+                    HStack { MonoIcon(symbol: "line.3.horizontal"); Text("Linear scrolling") }
                 }
-                LabeledContent {
-                    TrailingPicker(options: lineOptions,
-                                   selection: Binding(get: { model.config.mouse.wheel_lines }, set: { v in model.update { $0.mouse.wheel_lines = v } }))
-                } label: { HStack { MonoIcon(symbol: "arrow.down.to.line"); Text("Each notch scrolls") } }
-                .disabled(!model.config.mouse.linear_wheel)
-            } header: { Text("Scroll wheel") } footer: {
-                Text("Only notched mouse wheels. Trackpads and Magic Mouse keep their own scrolling.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(locked)
             Section {
-                ForEach(model.config.mouse.buttons, id: \.self) { b in
-                    let target = SettingsModel.mouseTarget(b.button, b.trigger)
-                    LabeledContent {
-                        HStack(spacing: 30) {
-                            Button {
-                                if model.recording == target { model.stopRecording() }
-                                model.setMouse(b.button, b.trigger, nil)
-                            } label: {
-                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                            }.buttonStyle(.borderless).help("Remove")
+                ButtonCaptureArea { b, t in captured(button: b, trigger: t) }
+            }
+            .disabled(locked)
+            ForEach(groups, id: \.0) { button, rows in
+                Section(mouseButtonName(button)) {
+                    ForEach(rows, id: \.0) { trigger, action in
+                        let target = SettingsModel.mouseTarget(button, trigger)
+                        LabeledContent {
                             if model.recording == target {
                                 Recorder(model: model, target: target)
                             } else {
-                                ActionMenu(model: model, current: b.action) { pick($0, button: b.button, trigger: b.trigger) }
+                                ActionMenu(model: model, button: button, trigger: trigger, current: action) {
+                                    pick($0, button: button, trigger: trigger)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Button {
+                                    if model.recording == target { model.stopRecording() }
+                                    if action == nil { model.pending = nil } else { model.setMouse(button, trigger, nil) }
+                                } label: {
+                                    Image(systemName: "minus").font(.system(size: 10, weight: .bold))
+                                        .frame(width: 18, height: 18)
+                                        .background(Circle().fill(Color.primary.opacity(0.08)))
+                                }.buttonStyle(.plain).help("Remove")
+                                Text(mouseTriggerName(trigger))
                             }
                         }
-                    } label: {
-                        HStack { MonoIcon(text: "\(b.button)"); Text("\(mouseButtonName(b.button)) · \(triggerName(b.trigger))") }
                     }
                 }
-                if model.config.mouse.buttons.isEmpty { Text("No button bindings yet").foregroundStyle(.secondary) }
-            } header: { Text("Mouse buttons") } footer: {
-                Text("Other buttons and clicks work as usual. With a double-click binding, that button's single click waits \(model.config.mouse.double_click_ms) ms; holds fire after \(model.config.mouse.hold_ms) ms.")
-                    .font(.caption).foregroundStyle(.secondary)
+                .disabled(locked)
             }
-            .disabled(locked)
-            Section {
-                ButtonCaptureArea(model: model)
-                LabeledContent {
-                    TrailingPicker(options: buttonOptions, selection: $model.newButton)
-                } label: { HStack { MonoIcon(symbol: "computermouse"); Text("Button") } }
-                LabeledContent {
-                    TrailingPicker(options: triggers, selection: $model.newTrigger)
-                } label: { HStack { MonoIcon(symbol: "hand.tap"); Text("Trigger") } }
-                LabeledContent {
-                    let target = SettingsModel.mouseTarget(model.newButton, model.newTrigger)
-                    if model.recording == target {
-                        Recorder(model: model, target: target)
-                    } else {
-                        // Shows what this button + trigger already does: picking replaces it.
-                        ActionMenu(model: model, current: model.mouseAction(model.newButton, model.newTrigger)) {
-                            pick($0, button: model.newButton, trigger: model.newTrigger)
-                        }
-                    }
-                } label: {
-                    HStack {
-                        MonoIcon(symbol: "plus")
-                        Text(model.captured ? "Action for \(mouseButtonName(model.newButton)) · \(triggerName(model.newTrigger))" : "Action")
-                            .fontWeight(model.captured ? .semibold : .regular)
-                    }
-                }
-            } header: { Text("Add a binding") } footer: {
-                Text("Hover the field and use the button the way you want to trigger it, or pick the button and trigger below. Left and right clicks stay normal clicks.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .disabled(locked)
-            // Any other file error (the [mouse] one is shown above).
-            if let e = model.status?.config_error, model.status?.mouse_config_error == nil {
-                Section {
-                    HStack(alignment: .top) {
-                        MonoIcon(symbol: "exclamationmark")
-                        Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            if let e = model.error { Text(e).foregroundStyle(.red).font(.callout) }
         }
         .formStyle(.grouped)
-    }
-
-    /// 3–8, plus a captured button outside that range.
-    var buttonOptions: [(Int, String)] {
-        var o = (3...8).map { ($0, mouseButtonName($0)) }
-        if !o.contains(where: { $0.0 == model.newButton }) { o.append((model.newButton, mouseButtonName(model.newButton))) }
-        return o
     }
 }
 
@@ -938,34 +970,28 @@ func openAccessibility() {
     if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
 }
 
-/// The "hover here and click a mouse button" field (Mac Mouse Fix's "+").
-/// It runs on the window's own events (otherMouseDown/Up on an NSView), so
-/// it works with the mouse tap paused or without Accessibility. While the
-/// pointer is over it the tap lets button presses through untouched
-/// (`tb_mouse_set_capturing`), so existing bindings don't fire. Only extra
-/// buttons (3 and up) are captured: left and right click stay normal UI
-/// clicks, and they can't be bound anyway.
+/// Mac Mouse Fix's "+" field: hover, then click, drag or scroll with a
+/// mouse button. It runs on the window's own events (an NSView's
+/// otherMouse*/scrollWheel), so it works with the mouse tap paused or
+/// without Accessibility. While the pointer is over it the tap lets button
+/// presses through untouched (`tb_mouse_set_capturing`), so existing
+/// bindings don't fire. Only extra buttons (3+) count: left and right
+/// clicks stay normal clicks and can't be bound.
 struct ButtonCaptureArea: View {
-    @ObservedObject var model: SettingsModel
+    var onCapture: (Int, String) -> Void
     @State private var hovering = false
     var body: some View {
-        VStack(spacing: 3) {
-            Image(systemName: "computermouse").font(.system(size: 16, weight: .light))
-            Text(hovering ? "Click, double-click or hold a mouse button" : "Hover here and click a mouse button")
-                .font(.system(size: 12, weight: .medium))
-            Text("Middle, back, forward or any other extra button").font(.caption).foregroundStyle(.secondary)
+        VStack(spacing: 6) {
+            Image(systemName: "plus").font(.system(size: 26, weight: .light))
+            Text("Click, drag or scroll here with a mouse button").font(.system(size: 12))
+                .foregroundStyle(hovering ? .primary : .secondary)
         }
-        .frame(maxWidth: .infinity, minHeight: 70)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(hovering ? 0.08 : 0.03)))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(Color.primary.opacity(hovering ? 0.55 : 0.18), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-        .overlay(ButtonCaptureField(onCapture: { button, trigger in
-            model.stopRecording()
-            model.newButton = button
-            model.newTrigger = trigger
-            model.captured = true
-        }, onHover: { hovering = $0 }))
-        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: 150)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(hovering ? 0.07 : 0.03)))
+        .overlay(RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.primary.opacity(hovering ? 0.5 : 0.18), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+        .overlay(ButtonCaptureField(onCapture: onCapture, onHover: { hovering = $0 }))
+        .padding(.vertical, 4)
     }
 }
 
@@ -984,14 +1010,17 @@ struct ButtonCaptureField: NSViewRepresentable {
     static func dismantleNSView(_ v: ButtonCaptureNSView, coordinator: ()) { v.stop() }
 }
 
-/// Transparent view on top of the capture field. The trigger logic is the
-/// core's (`CaptureDetector`, unit tested); this only forwards presses and
-/// asks again at the deadline it returns.
+/// Transparent view over the capture field. The trigger logic is the
+/// core's (`CaptureDetector`, unit tested); this forwards the events and
+/// reports a capture once the button is released (so the menu that opens
+/// then isn't fighting a held button).
 final class ButtonCaptureNSView: NSView {
     var onCapture: ((Int, String) -> Void)?
     var onHover: ((Bool) -> Void)?
     private var capturing = false
-    private var timer: Timer?
+    private var inside = false
+    private var pressed: Int?
+    private var result: (Int, String)?
     private var tracking: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -1002,49 +1031,70 @@ final class ButtonCaptureNSView: NSView {
         tracking = t
     }
 
-    override func mouseEntered(with event: NSEvent) { setCapturing(true) }
-    override func mouseExited(with event: NSEvent) { setCapturing(false) }
+    override func mouseEntered(with event: NSEvent) {
+        inside = true
+        setCapturing(true)
+    }
+    override func mouseExited(with event: NSEvent) {
+        inside = false
+        if pressed == nil { setCapturing(false) }   // keep it through a drag that leaves
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { stop() }
     }
 
-    func stop() { setCapturing(false) }
+    func stop() {
+        pressed = nil
+        result = nil
+        setCapturing(false)
+    }
 
     private func setCapturing(_ on: Bool) {
         guard on != capturing else { return }
         capturing = on
-        timer?.invalidate()
-        timer = nil
         Core.mouseSetCapturing(on)   // also starts a fresh gesture
         onHover?(on)
     }
 
-    override func otherMouseDown(with event: NSEvent) { feed(0, event) }
-    override func otherMouseUp(with event: NSEvent) { feed(1, event) }
-    // Left/right clicks and drags are left alone (default handling).
-
-    private func feed(_ kind: UInt8, _ event: NSEvent) {
-        if !capturing { setCapturing(true) }   // shown under a resting pointer
-        let button = UInt8(clamping: event.buttonNumber + 1)
-        handle(Core.mouseCapture(kind: kind, button: button, now: event.timestamp))
+    private func feed(_ kind: UInt8, button: Int, _ event: NSEvent) {
+        let p = event.locationInWindow
+        if let r = Core.mouseCapture(kind: kind, button: UInt8(clamping: button), x: p.x, y: p.y),
+           let b = r.button, let t = r.trigger {
+            result = (b, t)
+        }
     }
 
-    private func handle(_ r: CaptureResult?) {
-        timer?.invalidate()
-        timer = nil
-        if let b = r?.button, let t = r?.trigger {
-            onCapture?(b, t)
-            return
+    override func otherMouseDown(with event: NSEvent) {
+        if !capturing { setCapturing(true) }   // shown under a resting pointer
+        guard pressed == nil else { return }
+        pressed = event.buttonNumber + 1
+        result = nil
+        feed(0, button: event.buttonNumber + 1, event)
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard pressed != nil, result == nil else { return }
+        feed(2, button: 0, event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // Without a held button the Settings list scrolls as usual.
+        guard pressed != nil else { return super.scrollWheel(with: event) }
+        if result == nil { feed(3, button: 0, event) }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard let b = pressed, b == event.buttonNumber + 1 else { return }
+        feed(1, button: b, event)
+        pressed = nil
+        let done = result
+        result = nil
+        if !inside { setCapturing(false) }
+        if let (button, trigger) = done {
+            // After this event is handled, so the menu tracks cleanly.
+            DispatchQueue.main.async { [weak self] in self?.onCapture?(button, trigger) }
         }
-        guard let d = r?.deadline else { return }
-        // NSEvent timestamps and systemUptime share one clock.
-        let wait = max(0.001, d - ProcessInfo.processInfo.systemUptime)
-        let t = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
-            self?.handle(Core.mouseCapture(kind: 2, button: 0, now: ProcessInfo.processInfo.systemUptime))
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
     }
 }
 

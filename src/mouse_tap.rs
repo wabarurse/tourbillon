@@ -32,22 +32,49 @@ use objc2_core_foundation::{
     kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
+    CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventField, CGEventFlags,
+    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGMouseButton,
 };
 
 use crate::config::AppHotkey;
 use crate::hotkeys::{self, SendRunLoop, event_mask};
 use crate::mouse::{
-    AxisDelta, ButtonProcessor, Effect, MouseAction, MouseConfig, Press, Verdict, WheelRewrite,
-    is_wheel, key_flags,
+    AxisDelta, ButtonProcessor, Effect, MouseAction, MouseConfig, Press, Step, Verdict,
+    WheelRewrite, is_wheel, key_flags,
 };
 use crate::spaces::{self, EVENT_MARKER};
+use crate::system_actions;
 
 /// Set while the pointer is over Settings' "click a mouse button here"
 /// field: button presses then reach the window as they are, so the field
 /// sees them and existing bindings don't fire.
 pub static CAPTURING: AtomicBool = AtomicBool::new(false);
+
+/// Whether some bound button is held (so wheel events may belong to it).
+static BUTTON_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The direction (-1, 0, 1) of a wheel notch, vertical and horizontal;
+/// `None` for trackpad / Magic Mouse scrolling.
+fn wheel_notch(e: &CGEvent) -> Option<(i64, i64)> {
+    let int = |f| CGEvent::integer_value_field(Some(e), f);
+    if !is_wheel(
+        int(CGEventField::ScrollWheelEventIsContinuous),
+        int(CGEventField::ScrollWheelEventScrollPhase),
+        int(CGEventField::ScrollWheelEventMomentumPhase),
+    ) {
+        return None;
+    }
+    let dir = |(lines, fixed, points)| {
+        AxisDelta {
+            lines: int(lines),
+            fixed: CGEvent::double_value_field(Some(e), fixed),
+            points: int(points),
+        }
+        .direction()
+    };
+    Some((dir(AXES[0]), dir(AXES[1])))
+}
 
 /// Fire date offset for the idle timer (~30 years): it only fires when a
 /// deadline is set.
@@ -164,8 +191,9 @@ fn post_click(button: u8, press: Press) {
     }
 }
 
-/// Window, app and launcher actions; runs on the main thread.
+/// Actions that need the main thread (AppKit, the symbolic hot key API).
 fn perform_on_main(action: &MouseAction, hide_if_frontmost: bool) {
+    use system_actions::shk;
     let mtm = MainThreadMarker::new().expect("runs on the main run loop");
     match action {
         MouseAction::Key(s) => spaces::post_key(s.key_code, key_flags(*s)),
@@ -181,7 +209,42 @@ fn perform_on_main(action: &MouseAction, hide_if_frontmost: bool) {
         ),
         MouseAction::Launcher => hotkeys::fire_external(crate::ffi::HOTKEY_LAUNCHER),
         MouseAction::Clipboard => hotkeys::fire_external(crate::ffi::HOTKEY_CLIPBOARD),
+        MouseAction::LookUp => system_actions::look_up(),
+        MouseAction::SmartZoom => system_actions::smart_zoom(),
+        MouseAction::MissionControl => system_actions::post_symbolic_hot_key(shk::MISSION_CONTROL),
+        MouseAction::AppExpose => system_actions::post_symbolic_hot_key(shk::APP_EXPOSE),
+        MouseAction::ShowDesktop => system_actions::post_symbolic_hot_key(shk::SHOW_DESKTOP),
+        MouseAction::Launchpad => system_actions::launchpad(),
+        MouseAction::Back => system_actions::back_forward(false),
+        MouseAction::Forward => system_actions::back_forward(true),
+        // Handled by the processor (replays) or not click actions.
+        MouseAction::DefaultClick
+        | MouseAction::DragSpaces
+        | MouseAction::DragNavigate
+        | MouseAction::ScrollDesktopLaunchpad
+        | MouseAction::ScrollZoom
+        | MouseAction::ScrollSpaces
+        | MouseAction::ScrollVolume => {}
     }
+}
+
+fn step_on_main(step: Step) {
+    use system_actions::shk;
+    match step {
+        Step::SpaceLeft => system_actions::post_symbolic_hot_key(shk::SPACE_LEFT),
+        Step::SpaceRight => system_actions::post_symbolic_hot_key(shk::SPACE_RIGHT),
+        Step::VolumeUp => system_actions::volume(true),
+        Step::VolumeDown => system_actions::volume(false),
+    }
+}
+
+fn on_main(ctx: &Ctx, f: impl Fn() + 'static) {
+    let block = RcBlock::new(f);
+    unsafe {
+        ctx.main_loop
+            .perform_block(kCFRunLoopCommonModes.map(|m| m.as_ref()), Some(&block));
+    }
+    ctx.main_loop.wake_up();
 }
 
 fn run_effects(ctx: &Ctx, effects: Vec<Effect>, hide_if_frontmost: bool) {
@@ -195,16 +258,19 @@ fn run_effects(ctx: &Ctx, effects: Vec<Effect>, hide_if_frontmost: bool) {
                 CGPoint::new(press.x, press.y),
                 press.flags,
             ),
-            // Keys are posted right here: cheap, and they keep their order.
+            // Keys and gesture events are posted right here: cheap, and
+            // they keep their order.
             Effect::Run(MouseAction::Key(s)) => spaces::post_key(s.key_code, key_flags(s)),
+            Effect::Run(MouseAction::SmartZoom) => system_actions::smart_zoom(),
             Effect::Run(action) => {
-                let block = RcBlock::new(move || perform_on_main(&action, hide_if_frontmost));
-                unsafe {
-                    ctx.main_loop
-                        .perform_block(kCFRunLoopCommonModes.map(|m| m.as_ref()), Some(&block));
-                }
-                ctx.main_loop.wake_up();
+                on_main(ctx, move || perform_on_main(&action, hide_if_frontmost))
             }
+            Effect::Step(step) => on_main(ctx, move || step_on_main(step)),
+            Effect::Cursor(follow) => {
+                let _ = CGAssociateMouseAndMouseCursorPosition(follow);
+            }
+            Effect::Pan { dx, dy } => system_actions::pan(dx, dy),
+            Effect::Magnify { amount, phase } => system_actions::magnify(amount, phase),
         }
     }
 }
@@ -228,6 +294,7 @@ fn with_buttons(
     };
     let verdict = f(&mut b.processor, &mut effects);
     let deadline = b.processor.next_deadline();
+    BUTTON_HELD.store(b.processor.any_held(), Ordering::Relaxed);
     let hide = b.hide_if_frontmost;
     drop(b);
     schedule(ctx, deadline);
@@ -259,8 +326,8 @@ unsafe extern "C-unwind" fn tap_callback(
             warn!("mouse tap was disabled ({}), re-enabling", ty.0);
             // Releases may have been missed while it was off: forget every
             // press so no hold fires late and no next press is eaten.
-            with_buttons(ctx, |p, _| {
-                p.reset();
+            with_buttons(ctx, |p, out| {
+                p.reset(out);
                 Verdict::Pass
             });
             if let Some(tap) = &ctx.tap {
@@ -276,6 +343,14 @@ unsafe extern "C-unwind" fn tap_callback(
     }
     match ty {
         CGEventType::ScrollWheel => {
+            // A held button with a scroll binding takes wheel notches; the
+            // lock is only taken while some bound button is held.
+            if BUTTON_HELD.load(Ordering::Relaxed)
+                && let Some((v, h)) = wheel_notch(e)
+                && with_buttons(ctx, |p, out| p.scroll(now(), v, h, out)) == Verdict::Swallow
+            {
+                return std::ptr::null_mut();
+            }
             rewrite_scroll(e, WheelRewrite::unpack(ctx.wheel.load(Ordering::Relaxed)));
             ev_ptr
         }
@@ -311,7 +386,12 @@ unsafe extern "C-unwind" fn tap_callback(
                     )
                 }
                 CGEventType::OtherMouseUp => p.up(button, t, out),
-                _ => p.drag(button, t, at.x, at.y, out),
+                _ => {
+                    // Deltas keep coming while the pointer is frozen.
+                    let dx = CGEvent::integer_value_field(Some(e), CGEventField::MouseEventDeltaX);
+                    let dy = CGEvent::integer_value_field(Some(e), CGEventField::MouseEventDeltaY);
+                    p.drag(button, t, at.x, at.y, dx as f64, dy as f64, out)
+                }
             });
             match verdict {
                 Verdict::Pass => ev_ptr,
@@ -477,6 +557,9 @@ impl MouseDaemon {
 impl Drop for MouseDaemon {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Relaxed);
+        // Never leave the pointer frozen by a drag action.
+        let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        BUTTON_HELD.store(false, Ordering::Relaxed);
         self.tap_loop.stop();
     }
 }

@@ -199,22 +199,34 @@ extras = []                 # thermal, fan, load, procs
 reverse_wheel = false       # flip mouse wheels only; trackpads and Magic Mouse are untouched
 linear_wheel = false        # every notch scrolls exactly wheel_lines: no acceleration, no inertia
 wheel_lines = 3             # 3 lines = 30 px, like a slow notch in Mac Mouse Fix at medium speed
-hold_ms = 250               # Mac Mouse Fix's timings
+hold_ms = 250               # for older double_click / hold bindings
 double_click_ms = 260
 
 [[mouse.buttons]]
-button = 4                  # 3 = middle, 4 = back, 5 = forward, up to 32 (left/right can't be bound)
-trigger = "click"           # click | double_click | hold
-action = "key:cmd+["        # key:<shortcut> | snap:<action> | app:<bundle id> | launcher | clipboard
+button = 3                  # 3 = middle, 4, 5, … up to 32 (left/right can't be bound)
+trigger = "drag"            # click | drag | scroll  (double_click / hold from older configs still work)
+action = "drag_spaces"
 ```
+
+Actions per trigger:
+
+| Trigger | Actions |
+|---|---|
+| `click` | `look_up` (Look Up; Quick Look in Finder), `smart_zoom`, `mission_control`, `app_expose`, `show_desktop`, `launchpad` (Apps on macOS 26), `back`, `forward`, `default_click` (the button's own click), `key:<shortcut>`, `snap:<action>`, `app:<bundle id>`, `launcher`, `clipboard` |
+| `drag` | `drag_spaces` (up = Mission Control, down = App Exposé, left/right = switch Space), `drag_navigate` (drag pans the content) |
+| `scroll` | `scroll_desktop_launchpad`, `scroll_zoom` (pinch zoom), `scroll_spaces`, `scroll_volume` |
+
+In Settings › Mouse, hover the "+" area and click, drag or scroll with a button to add a binding.
+Mission Control, App Exposé, Show Desktop, Look Up and switching Spaces press the keyboard shortcut macOS
+has for them (if one is off or unbound, it is turned on with an out-of-reach key first, like Mac Mouse
+Fix). Smart Zoom and pinch zoom are synthetic gesture events, volume is the media key.
 
 A wheel tick is an event with `IsContinuous == 0`, no scroll phase and no momentum phase; it is edited in
 place by an HID-level event tap (its own thread, separate from the keyboard tap). Buttons without a
-binding pass untouched. A bound button's click fires on press when it has only a click binding, on
-release when it also has a hold, and after the double-click window when it has a double-click; if none of
-its bound triggers happened (a quick click on a hold-only button) the click is replayed where and with the
-modifiers it was pressed. Moving a bound button 7 px before anything fired turns it into a normal drag
-(middle-drag panning keeps working). A mistake in `[mouse]` (including an unknown key) only resets the
+binding pass untouched. A bound button's press waits to see what you do: moving it 7 px starts its drag
+action (the pointer stays put) or, without one, a normal drag; turning the wheel runs its scroll action;
+releasing runs its click action, or replays the click where and with the modifiers it was pressed. A
+button with only a click binding fires on press. A mistake in `[mouse]` (including an unknown key) only resets the
 mouse settings: the error shows in Settings, the Mouse controls are locked until it's fixed, and the
 section's keys and values are written back unchanged (comments inside it are not kept).
 

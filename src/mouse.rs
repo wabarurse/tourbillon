@@ -136,14 +136,42 @@ impl MouseConfig {
     }
 }
 
-/// One `[[mouse.buttons]]` entry.
+/// One `[[mouse.buttons]]` entry. The action must suit the trigger (a drag
+/// action for `drag`, a scroll action for `scroll`, any other for clicks).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawBinding")]
 pub struct MouseBinding {
-    #[serde(deserialize_with = "button_number")]
     pub button: u8,
     pub trigger: Trigger,
     pub action: MouseAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBinding {
+    #[serde(deserialize_with = "button_number")]
+    button: u8,
+    trigger: Trigger,
+    action: MouseAction,
+}
+
+impl TryFrom<RawBinding> for MouseBinding {
+    type Error = String;
+    fn try_from(r: RawBinding) -> Result<Self, String> {
+        if r.action.kind() != r.trigger.kind() {
+            return Err(format!(
+                "`{}` can't be used for a {} on button {}",
+                r.action,
+                r.trigger.name(),
+                r.button
+            ));
+        }
+        Ok(Self {
+            button: r.button,
+            trigger: r.trigger,
+            action: r.action,
+        })
+    }
 }
 
 fn button_number<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
@@ -157,12 +185,48 @@ fn button_number<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     }
 }
 
+/// What the user does with a button. `click`, `drag` and `scroll` are what
+/// Settings offers; `double_click` and `hold` (from earlier versions) still
+/// load and work, so existing configs keep their bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
+    /// Press and release without dragging or scrolling.
     Click,
+    /// Hold and move past [`DRAG_THRESHOLD_PX`].
+    Drag,
+    /// Hold and turn the wheel.
+    Scroll,
     DoubleClick,
     Hold,
+}
+
+/// Which family of actions a trigger takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    Click,
+    Drag,
+    Scroll,
+}
+
+impl Trigger {
+    pub fn kind(self) -> ActionKind {
+        match self {
+            Self::Drag => ActionKind::Drag,
+            Self::Scroll => ActionKind::Scroll,
+            Self::Click | Self::DoubleClick | Self::Hold => ActionKind::Click,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Drag => "drag",
+            Self::Scroll => "scroll",
+            Self::DoubleClick => "double_click",
+            Self::Hold => "hold",
+        }
+    }
 }
 
 /// What a mouse button does.
@@ -177,6 +241,64 @@ pub enum MouseAction {
     Launcher,
     /// Open the launcher in clipboard history.
     Clipboard,
+    /// Look up the word under the pointer; Quick Look in Finder.
+    LookUp,
+    /// The trackpad's two-finger double-tap zoom.
+    SmartZoom,
+    MissionControl,
+    AppExpose,
+    ShowDesktop,
+    Launchpad,
+    Back,
+    Forward,
+    /// The button's own click (e.g. a middle click), as if unbound.
+    DefaultClick,
+    /// Drag up = Mission Control, down = App Exposé, left/right = Spaces.
+    DragSpaces,
+    /// Drag pans the content under the pointer.
+    DragNavigate,
+    /// Scroll one way = Launchpad, the other = Show Desktop.
+    ScrollDesktopLaunchpad,
+    ScrollZoom,
+    ScrollSpaces,
+    ScrollVolume,
+}
+
+/// The fixed-name actions and their config names.
+const NAMED_ACTIONS: &[(&str, MouseAction)] = &[
+    ("launcher", MouseAction::Launcher),
+    ("clipboard", MouseAction::Clipboard),
+    ("look_up", MouseAction::LookUp),
+    ("smart_zoom", MouseAction::SmartZoom),
+    ("mission_control", MouseAction::MissionControl),
+    ("app_expose", MouseAction::AppExpose),
+    ("show_desktop", MouseAction::ShowDesktop),
+    ("launchpad", MouseAction::Launchpad),
+    ("back", MouseAction::Back),
+    ("forward", MouseAction::Forward),
+    ("default_click", MouseAction::DefaultClick),
+    ("drag_spaces", MouseAction::DragSpaces),
+    ("drag_navigate", MouseAction::DragNavigate),
+    (
+        "scroll_desktop_launchpad",
+        MouseAction::ScrollDesktopLaunchpad,
+    ),
+    ("scroll_zoom", MouseAction::ScrollZoom),
+    ("scroll_spaces", MouseAction::ScrollSpaces),
+    ("scroll_volume", MouseAction::ScrollVolume),
+];
+
+impl MouseAction {
+    pub fn kind(&self) -> ActionKind {
+        match self {
+            Self::DragSpaces | Self::DragNavigate => ActionKind::Drag,
+            Self::ScrollDesktopLaunchpad
+            | Self::ScrollZoom
+            | Self::ScrollSpaces
+            | Self::ScrollVolume => ActionKind::Scroll,
+            _ => ActionKind::Click,
+        }
+    }
 }
 
 impl fmt::Display for MouseAction {
@@ -185,8 +307,14 @@ impl fmt::Display for MouseAction {
             Self::Key(s) => write!(f, "key:{s}"),
             Self::Snap(a) => write!(f, "snap:{a}"),
             Self::App(b) => write!(f, "app:{b}"),
-            Self::Launcher => f.write_str("launcher"),
-            Self::Clipboard => f.write_str("clipboard"),
+            named => {
+                let name = NAMED_ACTIONS
+                    .iter()
+                    .find(|(_, a)| a == named)
+                    .map(|(n, _)| *n)
+                    .expect("every other action is named");
+                f.write_str(name)
+            }
         }
     }
 }
@@ -200,10 +328,13 @@ impl FromStr for MouseAction {
             Some(("key", k)) => k.parse().map(Self::Key).map_err(|e| format!("`{s}`: {e}")),
             Some(("snap", a)) => a.parse().map(Self::Snap),
             Some(("app", b)) if !b.trim().is_empty() => Ok(Self::App(b.trim().to_string())),
-            None if s == "launcher" => Ok(Self::Launcher),
-            None if s == "clipboard" => Ok(Self::Clipboard),
+            None => NAMED_ACTIONS
+                .iter()
+                .find(|(n, _)| *n == s)
+                .map(|(_, a)| a.clone())
+                .ok_or_else(|| format!("unknown mouse action `{s}`")),
             _ => Err(format!(
-                "unknown mouse action `{s}` (use key:<shortcut>, snap:<action>, app:<bundle id>, launcher or clipboard)"
+                "unknown mouse action `{s}` (use key:<shortcut>, snap:<action>, app:<bundle id> or a named action)"
             )),
         }
     }
@@ -331,9 +462,20 @@ pub enum Verdict {
     Swallow,
 }
 
-/// Moving a pressed button this far (px) turns it into a plain drag
+/// Moving a pressed button this far (px) makes it a drag, not a click
 /// (Mac Mouse Fix's drag threshold).
 pub const DRAG_THRESHOLD_PX: f64 = 7.0;
+/// How far (px, along one axis) a "Spaces & Mission Control" drag goes
+/// before it acts.
+pub const DRAG_GESTURE_PX: f64 = 40.0;
+/// Least time (s) between two Space switches while scrolling.
+pub const SPACE_STEP_INTERVAL: f64 = 0.35;
+/// Magnification per wheel notch for "Zoom In or Out".
+pub const ZOOM_PER_TICK: f64 = 0.1;
+/// IOHIDEventPhaseBits of a synthetic pinch gesture.
+pub const PHASE_BEGAN: i64 = 1;
+pub const PHASE_CHANGED: i64 = 2;
+pub const PHASE_ENDED: i64 = 4;
 
 /// Where, and with which modifier flags, a button went down.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -343,6 +485,15 @@ pub struct Press {
     pub flags: u64,
 }
 
+/// One-off system steps that drag and scroll gestures produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    SpaceLeft,
+    SpaceRight,
+    VolumeUp,
+    VolumeDown,
+}
+
 /// Side effects of an event or a timer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -350,10 +501,24 @@ pub enum Effect {
     /// Post a plain click of this button, where and as it was pressed: it
     /// was swallowed, but none of its bound triggers happened.
     Replay(u8, Press),
-    /// The pressed button is being dragged: post its real press (where it
-    /// was pressed), then the current drag event. The rest of the drag and
-    /// the release pass through.
+    /// The pressed button is being dragged without a drag binding: post its
+    /// real press (where it was pressed), then the current drag event. The
+    /// rest of the drag and the release pass through.
     PressThrough(u8, Press),
+    /// A drag action starts (false: the pointer stops following the mouse)
+    /// or ends (true: it follows again).
+    Cursor(bool),
+    /// Scroll the content under the pointer by these pixels.
+    Pan {
+        dx: f64,
+        dy: f64,
+    },
+    Step(Step),
+    /// A pinch-zoom gesture event.
+    Magnify {
+        amount: f64,
+        phase: i64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -361,6 +526,16 @@ struct ButtonBindings {
     click: Option<MouseAction>,
     double: Option<MouseAction>,
     hold: Option<MouseAction>,
+    drag: Option<MouseAction>,
+    scroll: Option<MouseAction>,
+}
+
+impl ButtonBindings {
+    /// Whether a press must wait to see what the user does (anything bound
+    /// besides a click).
+    fn waits(&self) -> bool {
+        self.double.is_some() || self.hold.is_some() || self.drag.is_some() || self.scroll.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -372,21 +547,31 @@ enum Phase {
     AwaitingSecond { until: f64, press: Press },
     /// An action fired on the press (or the hold timer): swallow the release.
     Fired,
-    /// Turned into a drag; its real press was posted, so the release passes.
+    /// Turned into a plain drag; its real press was posted, so the rest passes.
     Dragging,
+    /// A drag action runs: drags are swallowed and drive it. `x`/`y` add up
+    /// the movement; `done` once a one-shot gesture fired.
+    DragAction { x: f64, y: f64, done: bool },
+    /// A scroll action runs while the button is held.
+    ScrollAction {
+        dir: i64,
+        last_step: f64,
+        zooming: bool,
+    },
 }
 
-/// The click / double-click / hold state machine for buttons 3 and up,
-/// modelled on Mac Mouse Fix's `ClickCycle`. Times are in seconds.
+/// The state machine for buttons 3 and up, modelled on Mac Mouse Fix's
+/// `ClickCycle` and modified drag/scroll. Times are in seconds.
 ///
-/// When an action fires, depending on what else the button has bound:
-/// * click only: on press (no delay)
-/// * click + hold: click on release (before the hold time), hold on the timer
-/// * double-click bound: click when the double-click window runs out
+/// A bound button's press is swallowed, then what the user does decides:
+/// * moves past [`DRAG_THRESHOLD_PX`]: its drag action runs (the pointer
+///   stays put) or, without one, it becomes an ordinary drag;
+/// * turns the wheel: its scroll action runs, or the scroll passes;
+/// * releases: its click action, or the click is replayed.
 ///
-/// Unbound buttons pass untouched. A bound button whose triggers didn't
-/// happen (e.g. a quick click on a hold-only button) is replayed as a click,
-/// and one that is dragged before anything fired becomes a plain drag.
+/// A click fires on press when the button has nothing else bound. Legacy
+/// `double_click` / `hold` bindings keep working (click then waits for the
+/// double-click window; hold fires on the timer). Unbound buttons pass.
 #[derive(Debug, Clone)]
 pub struct ButtonProcessor {
     bindings: HashMap<u8, ButtonBindings>,
@@ -404,6 +589,8 @@ impl ButtonProcessor {
                 Trigger::Click => &mut entry.click,
                 Trigger::DoubleClick => &mut entry.double,
                 Trigger::Hold => &mut entry.hold,
+                Trigger::Drag => &mut entry.drag,
+                Trigger::Scroll => &mut entry.scroll,
             };
             // The first binding for a button + trigger wins.
             slot.get_or_insert_with(|| b.action.clone());
@@ -420,10 +607,20 @@ impl ButtonProcessor {
         self.bindings.contains_key(&button)
     }
 
+    /// Whether a bound button is pressed with nothing decided yet or a
+    /// scroll action running (wheel notches may belong to it).
+    pub fn any_held(&self) -> bool {
+        self.phases
+            .values()
+            .any(|p| matches!(p, Phase::Down { .. } | Phase::ScrollAction { .. }))
+    }
+
     /// Forget every press in progress (the tap was disabled and may have
-    /// missed releases).
-    pub fn reset(&mut self) {
-        self.phases.clear();
+    /// missed releases), ending a running drag or zoom gesture.
+    pub fn reset(&mut self, out: &mut Vec<Effect>) {
+        for (_, phase) in self.phases.drain() {
+            end_gesture(phase, out);
+        }
     }
 
     pub fn down(&mut self, button: u8, now: f64, press: Press, out: &mut Vec<Effect>) -> Verdict {
@@ -431,7 +628,11 @@ impl ButtonProcessor {
         let Some(b) = self.bindings.get(&button) else {
             return Verdict::Pass;
         };
-        match self.phases.get(&button) {
+        // Only "its own click" bound: nothing to do, the real press passes.
+        if !b.waits() && b.click == Some(MouseAction::DefaultClick) {
+            return Verdict::Pass;
+        }
+        match self.phases.get(&button).copied() {
             Some(Phase::AwaitingSecond { .. }) => {
                 if let Some(a) = &b.double {
                     out.push(Effect::Run(a.clone()));
@@ -439,36 +640,158 @@ impl ButtonProcessor {
                 self.phases.insert(button, Phase::Fired);
             }
             Some(Phase::Down { .. }) => {} // a second press without a release: keep the cycle
-            // `Fired`/`Dragging` with a new press: the release was missed.
-            _ if b.hold.is_none() && b.double.is_none() => {
-                if let Some(a) = &b.click {
-                    out.push(Effect::Run(a.clone()));
+            // Anything else with a new press: the release was missed.
+            other => {
+                if let Some(p) = other {
+                    end_gesture(p, out);
                 }
-                self.phases.insert(button, Phase::Fired);
-            }
-            _ => {
-                self.phases
-                    .insert(button, Phase::Down { since: now, press });
+                if b.waits() {
+                    self.phases
+                        .insert(button, Phase::Down { since: now, press });
+                } else {
+                    if let Some(a) = &b.click {
+                        out.push(Effect::Run(a.clone()));
+                    }
+                    self.phases.insert(button, Phase::Fired);
+                }
             }
         }
         Verdict::Swallow
     }
 
-    /// The pressed `button` moved to (`x`, `y`). Past [`DRAG_THRESHOLD_PX`]
-    /// from where it was pressed, before any trigger fired, the cycle ends
-    /// and it becomes an ordinary drag: [`Effect::PressThrough`] and
-    /// `Swallow` (the tap re-posts this drag after the press). Every other
-    /// drag passes: dropping drags would freeze the cursor.
-    pub fn drag(&mut self, button: u8, now: f64, x: f64, y: f64, out: &mut Vec<Effect>) -> Verdict {
+    /// The pressed `button` moved to (`x`, `y`), by (`dx`, `dy`) since the
+    /// last event. Past [`DRAG_THRESHOLD_PX`] from where it was pressed,
+    /// before anything fired, it becomes a drag: its drag action starts
+    /// (this and later drags are swallowed), or without one it turns into
+    /// an ordinary drag ([`Effect::PressThrough`] + `Swallow`: the tap
+    /// re-posts this drag after the press). Every other drag passes:
+    /// dropping it would freeze the cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag(
+        &mut self,
+        button: u8,
+        now: f64,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        out: &mut Vec<Effect>,
+    ) -> Verdict {
         self.tick(now, out);
-        if let Some(Phase::Down { press, .. }) = self.phases.get(&button).copied()
-            && (x - press.x).hypot(y - press.y) >= DRAG_THRESHOLD_PX
-        {
-            out.push(Effect::PressThrough(button, press));
-            self.phases.insert(button, Phase::Dragging);
-            return Verdict::Swallow;
+        let drag_action = self.bindings.get(&button).and_then(|b| b.drag.clone());
+        match self.phases.get(&button).copied() {
+            Some(Phase::Down { press, .. })
+                if (x - press.x).hypot(y - press.y) >= DRAG_THRESHOLD_PX =>
+            {
+                match drag_action {
+                    Some(action) => {
+                        out.push(Effect::Cursor(false));
+                        // This event's own movement counts as the first step.
+                        let before = (x - press.x - dx, y - press.y - dy, false);
+                        let phase = drag_step(&action, before, (dx, dy), out);
+                        self.phases.insert(button, phase);
+                    }
+                    None => {
+                        out.push(Effect::PressThrough(button, press));
+                        self.phases.insert(button, Phase::Dragging);
+                    }
+                }
+                Verdict::Swallow
+            }
+            Some(Phase::DragAction { x: ax, y: ay, done }) => {
+                if let Some(action) = drag_action {
+                    let phase = drag_step(&action, (ax, ay, done), (dx, dy), out);
+                    self.phases.insert(button, phase);
+                }
+                Verdict::Swallow
+            }
+            _ => Verdict::Pass,
         }
-        Verdict::Pass
+    }
+
+    /// A wheel notch (`v`, `h`: -1, 0 or 1; positive = up / left) while
+    /// buttons may be held. A held button with a scroll binding takes it
+    /// (`Swallow`); otherwise the scroll passes.
+    pub fn scroll(&mut self, now: f64, v: i64, h: i64, out: &mut Vec<Effect>) -> Verdict {
+        let mut held: Vec<u8> = self
+            .phases
+            .iter()
+            .filter(|(_, p)| matches!(p, Phase::Down { .. } | Phase::ScrollAction { .. }))
+            .map(|(b, _)| *b)
+            .filter(|b| self.bindings.get(b).is_some_and(|x| x.scroll.is_some()))
+            .collect();
+        held.sort_unstable();
+        let Some(&button) = held.first() else {
+            return Verdict::Pass;
+        };
+        let action = self.bindings[&button]
+            .scroll
+            .clone()
+            .expect("filtered above");
+        let (mut dir, mut last_step, mut zooming) = match self.phases[&button] {
+            Phase::ScrollAction {
+                dir,
+                last_step,
+                zooming,
+            } => (dir, last_step, zooming),
+            _ => (0, f64::NEG_INFINITY, false),
+        };
+        let notch = if v != 0 { v } else { h };
+        if notch != 0 {
+            match action {
+                MouseAction::ScrollDesktopLaunchpad => {
+                    // Both are toggles: act once per direction.
+                    if notch != dir {
+                        out.push(Effect::Run(if notch > 0 {
+                            MouseAction::Launchpad
+                        } else {
+                            MouseAction::ShowDesktop
+                        }));
+                    }
+                }
+                MouseAction::ScrollZoom => {
+                    if !zooming {
+                        out.push(Effect::Magnify {
+                            amount: 0.0,
+                            phase: PHASE_BEGAN,
+                        });
+                        zooming = true;
+                    }
+                    out.push(Effect::Magnify {
+                        amount: notch as f64 * ZOOM_PER_TICK,
+                        phase: PHASE_CHANGED,
+                    });
+                }
+                MouseAction::ScrollSpaces => {
+                    if now - last_step >= SPACE_STEP_INTERVAL {
+                        out.push(Effect::Step(if notch > 0 {
+                            Step::SpaceLeft
+                        } else {
+                            Step::SpaceRight
+                        }));
+                        last_step = now;
+                    }
+                }
+                MouseAction::ScrollVolume => {
+                    out.push(Effect::Step(if notch > 0 {
+                        Step::VolumeUp
+                    } else {
+                        Step::VolumeDown
+                    }));
+                }
+                _ => {}
+            }
+            dir = notch;
+        }
+        self.phases.insert(
+            button,
+            Phase::ScrollAction {
+                dir,
+                last_step,
+                zooming,
+            },
+        );
+        Verdict::Swallow
     }
 
     pub fn up(&mut self, button: u8, now: f64, out: &mut Vec<Effect>) -> Verdict {
@@ -483,7 +806,8 @@ impl ButtonProcessor {
                 self.phases.remove(&button);
                 return Verdict::Pass;
             }
-            Some(Phase::Fired) => {
+            Some(p @ (Phase::Fired | Phase::DragAction { .. } | Phase::ScrollAction { .. })) => {
+                end_gesture(p, out);
                 self.phases.remove(&button);
             }
             Some(Phase::Down { press, .. }) if b.double.is_some() => {
@@ -543,94 +867,125 @@ impl ButtonProcessor {
     }
 }
 
+/// Ends what a phase left running: the frozen pointer of a drag action, or
+/// a pinch gesture.
+fn end_gesture(phase: Phase, out: &mut Vec<Effect>) {
+    match phase {
+        Phase::DragAction { .. } => out.push(Effect::Cursor(true)),
+        Phase::ScrollAction { zooming: true, .. } => out.push(Effect::Magnify {
+            amount: 0.0,
+            phase: PHASE_ENDED,
+        }),
+        _ => {}
+    }
+}
+
+/// One drag event of a running drag action: `(x, y, done)` is the movement
+/// so far, `(dx, dy)` this event's. Returns the new phase.
+fn drag_step(
+    action: &MouseAction,
+    (x, y, done): (f64, f64, bool),
+    (dx, dy): (f64, f64),
+    out: &mut Vec<Effect>,
+) -> Phase {
+    let (x, y) = (x + dx, y + dy);
+    let mut done = done;
+    match action {
+        // Pan follows the hand: drag down and the content moves down.
+        MouseAction::DragNavigate if dx != 0.0 || dy != 0.0 => out.push(Effect::Pan { dx, dy }),
+        MouseAction::DragSpaces if !done && x.abs().max(y.abs()) >= DRAG_GESTURE_PX => {
+            done = true;
+            out.push(if y.abs() > x.abs() {
+                // Screen y grows downwards.
+                Effect::Run(if y < 0.0 {
+                    MouseAction::MissionControl
+                } else {
+                    MouseAction::AppExpose
+                })
+            } else {
+                // Like a swipe: drag left to go to the Space on the right.
+                Effect::Step(if x < 0.0 {
+                    Step::SpaceRight
+                } else {
+                    Step::SpaceLeft
+                })
+            });
+        }
+        _ => {}
+    }
+    Phase::DragAction { x, y, done }
+}
+
 // ------------------------------------------------------------------ capture
 
-/// Settings' "click a mouse button here" field: works out which button and
-/// trigger the user just performed, with the same timings as the bindings
-/// (Mac Mouse Fix's "+" field). Times are in seconds.
-///
-/// * held past the hold time → `hold` (reported while still held)
-/// * released, then pressed again within the double-click window →
-///   `double_click` (reported on the second press)
-/// * released and the window runs out → `click`
-#[derive(Debug, Clone)]
+/// Settings' "+" field: works out which button and trigger the user just
+/// performed over it, like Mac Mouse Fix's. No timers: a click is a press
+/// and release without moving past [`DRAG_THRESHOLD_PX`] or scrolling.
+#[derive(Debug, Clone, Default)]
 pub struct CaptureDetector {
-    hold: f64,
-    double_click: f64,
     state: Capture,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 enum Capture {
+    #[default]
     Idle,
     Down {
         button: u8,
-        since: f64,
+        x: f64,
+        y: f64,
     },
-    Released {
-        button: u8,
-        until: f64,
-    },
-    /// Reported (hold or double-click); waiting for the release.
+    /// Reported (drag or scroll); waiting for the release.
     Done {
         button: u8,
     },
 }
 
 impl CaptureDetector {
-    pub fn new(config: &MouseConfig) -> Self {
-        Self {
-            hold: f64::from(config.hold_ms) / 1000.0,
-            double_click: f64::from(config.double_click_ms) / 1000.0,
-            state: Capture::Idle,
-        }
-    }
-
     pub fn reset(&mut self) {
         self.state = Capture::Idle;
     }
 
-    /// A button went down. Returns a finished capture, if any.
-    pub fn down(&mut self, button: u8, now: f64) -> Option<(u8, Trigger)> {
-        if let Some(done) = self.tick(now) {
-            // The previous gesture ended before this press (the caller's
-            // timer was late): report it; this press is dropped.
-            self.state = Capture::Idle;
-            return Some(done);
-        }
-        match self.state {
-            Capture::Idle => {
-                self.state = Capture::Down { button, since: now };
-                None
-            }
-            Capture::Released { button: b, .. } if b == button => {
-                self.state = Capture::Done { button };
-                Some((button, Trigger::DoubleClick))
-            }
-            // Another button after a click: the click stands.
-            Capture::Released { button: b, .. } => {
-                self.state = Capture::Down { button, since: now };
-                Some((b, Trigger::Click))
-            }
-            // A second button while one is held: ignored.
-            Capture::Down { .. } | Capture::Done { .. } => None,
+    /// A button went down at (`x`, `y`). A second button while one is held
+    /// is ignored.
+    pub fn down(&mut self, button: u8, x: f64, y: f64) {
+        if self.state == Capture::Idle {
+            self.state = Capture::Down { button, x, y };
         }
     }
 
-    /// A button went up. Returns a finished capture, if any.
-    pub fn up(&mut self, button: u8, now: f64) -> Option<(u8, Trigger)> {
+    /// The pointer moved to (`x`, `y`) with a button held.
+    pub fn drag(&mut self, x: f64, y: f64) -> Option<(u8, Trigger)> {
         match self.state {
-            Capture::Down { button: b, since } if b == button => {
-                if now >= since + self.hold {
-                    // The timer was late: it was a hold.
-                    self.state = Capture::Idle;
-                    return Some((button, Trigger::Hold));
-                }
-                self.state = Capture::Released {
-                    button,
-                    until: now + self.double_click,
-                };
-                None
+            Capture::Down {
+                button,
+                x: x0,
+                y: y0,
+            } if (x - x0).hypot(y - y0) >= DRAG_THRESHOLD_PX => {
+                self.state = Capture::Done { button };
+                Some((button, Trigger::Drag))
+            }
+            _ => None,
+        }
+    }
+
+    /// The wheel turned.
+    pub fn scroll(&mut self) -> Option<(u8, Trigger)> {
+        match self.state {
+            Capture::Down { button, .. } => {
+                self.state = Capture::Done { button };
+                Some((button, Trigger::Scroll))
+            }
+            _ => None,
+        }
+    }
+
+    /// A button went up.
+    pub fn up(&mut self, button: u8) -> Option<(u8, Trigger)> {
+        match self.state {
+            Capture::Down { button: b, .. } if b == button => {
+                self.state = Capture::Idle;
+                Some((button, Trigger::Click))
             }
             Capture::Done { button: b } if b == button => {
                 self.state = Capture::Idle;
@@ -639,35 +994,12 @@ impl CaptureDetector {
             _ => None,
         }
     }
-
-    /// Report what the passing of time decided (hold reached, double-click
-    /// window over).
-    pub fn tick(&mut self, now: f64) -> Option<(u8, Trigger)> {
-        match self.state {
-            Capture::Down { button, since } if now >= since + self.hold => {
-                self.state = Capture::Done { button };
-                Some((button, Trigger::Hold))
-            }
-            Capture::Released { button, until } if now >= until => {
-                self.state = Capture::Idle;
-                Some((button, Trigger::Click))
-            }
-            _ => None,
-        }
-    }
-
-    /// When [`Self::tick`] next has something to decide.
-    pub fn next_deadline(&self) -> Option<f64> {
-        match self.state {
-            Capture::Down { since, .. } => Some(since + self.hold),
-            Capture::Released { until, .. } => Some(until),
-            _ => None,
-        }
-    }
 }
 
 fn click_or_replay(b: &ButtonBindings, button: u8, press: Press) -> Effect {
     match &b.click {
+        // "Default click" is the button's own click.
+        Some(MouseAction::DefaultClick) => Effect::Replay(button, press),
         Some(a) => Effect::Run(a.clone()),
         None => Effect::Replay(button, press),
     }
@@ -702,7 +1034,10 @@ mod tests {
         Down(u8, f64),
         DownAt(u8, f64, Press),
         Up(u8, f64),
+        /// Moved to (x, y); the delta is from the previous drag (or the origin).
         Drag(u8, f64, f64, f64),
+        /// A wheel notch: (time, vertical, horizontal).
+        Wheel(f64, i64, i64),
         Tick(f64),
         Reset,
     }
@@ -721,19 +1056,31 @@ mod tests {
     /// Feed events; returns each event's verdict (None for ticks) and every effect.
     fn feed(p: &mut ButtonProcessor, events: &[Ev]) -> (Vec<Option<Verdict>>, Vec<Effect>) {
         let mut out = Vec::new();
+        let mut at = (0.0, 0.0);
         let verdicts = events
             .iter()
             .map(|e| match *e {
-                Down(b, t) => Some(p.down(b, t, ORIGIN, &mut out)),
-                DownAt(b, t, press) => Some(p.down(b, t, press, &mut out)),
+                Down(b, t) => {
+                    at = (0.0, 0.0);
+                    Some(p.down(b, t, ORIGIN, &mut out))
+                }
+                DownAt(b, t, press) => {
+                    at = (press.x, press.y);
+                    Some(p.down(b, t, press, &mut out))
+                }
                 Up(b, t) => Some(p.up(b, t, &mut out)),
-                Drag(b, t, x, y) => Some(p.drag(b, t, x, y, &mut out)),
+                Drag(b, t, x, y) => {
+                    let (dx, dy) = (x - at.0, y - at.1);
+                    at = (x, y);
+                    Some(p.drag(b, t, x, y, dx, dy, &mut out))
+                }
+                Wheel(t, v, h) => Some(p.scroll(t, v, h, &mut out)),
                 Tick(t) => {
                     p.tick(t, &mut out);
                     None
                 }
                 Reset => {
-                    p.reset();
+                    p.reset(&mut out);
                     None
                 }
             })
@@ -744,9 +1091,227 @@ mod tests {
     const S: Option<Verdict> = Some(Verdict::Swallow);
     const P: Option<Verdict> = Some(Verdict::Pass);
 
+    /// Click, drag and scroll triggers (what Settings offers).
+    #[test]
+    fn click_drag_and_scroll_triggers() {
+        use Trigger::{Click, Scroll};
+        let drag = Trigger::Drag;
+        let click = (3, Click, "mission_control");
+        let nav = (3, drag, "drag_navigate");
+        let spaces = (3, drag, "drag_spaces");
+        let zoom = (3, Scroll, "scroll_zoom");
+        let volume = (3, Scroll, "scroll_volume");
+        let sp_scroll = (3, Scroll, "scroll_spaces");
+        let desk = (3, Scroll, "scroll_desktop_launchpad");
+        let default = (3, Click, "default_click");
+        let pan = |dx, dy| Effect::Pan { dx, dy };
+        let mag = |amount, phase| Effect::Magnify { amount, phase };
+        type Case = (
+            Vec<(u8, Trigger, &'static str)>,
+            Vec<Ev>,
+            Vec<Option<Verdict>>,
+            Vec<Effect>,
+        );
+        let cases: Vec<Case> = vec![
+            // Click with a drag binding too: waits for the release, then fires.
+            (
+                vec![click, nav],
+                vec![Down(3, 0.0), Up(3, 0.1)],
+                vec![S, S],
+                vec![run("mission_control")],
+            ),
+            // Small moves are still a click (they pass so the cursor moves).
+            (
+                vec![click, nav],
+                vec![Down(3, 0.0), Drag(3, 0.05, 3.0, 3.0), Up(3, 0.1)],
+                vec![S, P, S],
+                vec![run("mission_control")],
+            ),
+            // Past the threshold: the drag action takes over, the pointer
+            // freezes, every drag is swallowed and pans; release unfreezes,
+            // no click.
+            (
+                vec![click, nav],
+                vec![
+                    Down(3, 0.0),
+                    Drag(3, 0.05, 6.0, 4.0),
+                    Drag(3, 0.1, 6.0, 10.0),
+                    Up(3, 0.2),
+                ],
+                vec![S, S, S, S],
+                vec![
+                    Effect::Cursor(false),
+                    pan(6.0, 4.0),
+                    pan(0.0, 6.0),
+                    Effect::Cursor(true),
+                ],
+            ),
+            // Spaces & Mission Control: one action per drag, by direction.
+            (
+                vec![spaces],
+                vec![
+                    Down(3, 0.0),
+                    Drag(3, 0.1, 0.0, -10.0),
+                    Drag(3, 0.2, 0.0, -45.0),
+                    Drag(3, 0.3, 0.0, -90.0),
+                    Up(3, 0.4),
+                ],
+                vec![S, S, S, S, S],
+                vec![
+                    Effect::Cursor(false),
+                    run("mission_control"),
+                    Effect::Cursor(true),
+                ],
+            ),
+            (
+                vec![spaces],
+                vec![Down(3, 0.0), Drag(3, 0.1, 0.0, 50.0), Up(3, 0.4)],
+                vec![S, S, S],
+                vec![
+                    Effect::Cursor(false),
+                    run("app_expose"),
+                    Effect::Cursor(true),
+                ],
+            ),
+            (
+                vec![spaces],
+                vec![
+                    Down(3, 0.0),
+                    Drag(3, 0.1, -20.0, 0.0),
+                    Drag(3, 0.2, -41.0, 2.0),
+                    Up(3, 0.4),
+                ],
+                vec![S, S, S, S],
+                vec![
+                    Effect::Cursor(false),
+                    Effect::Step(Step::SpaceRight),
+                    Effect::Cursor(true),
+                ],
+            ),
+            // Click + scroll binding, no scroll: still a click on release.
+            (
+                vec![click, zoom],
+                vec![Down(3, 0.0), Up(3, 0.1)],
+                vec![S, S],
+                vec![run("mission_control")],
+            ),
+            // Scroll while held: zoom gesture began/changed/ended; no click.
+            (
+                vec![click, zoom],
+                vec![
+                    Down(3, 0.0),
+                    Wheel(0.1, 1, 0),
+                    Wheel(0.2, -1, 0),
+                    Up(3, 0.3),
+                ],
+                vec![S, S, S, S],
+                vec![
+                    mag(0.0, PHASE_BEGAN),
+                    mag(ZOOM_PER_TICK, PHASE_CHANGED),
+                    mag(-ZOOM_PER_TICK, PHASE_CHANGED),
+                    mag(0.0, PHASE_ENDED),
+                ],
+            ),
+            // Volume: one step per notch; horizontal notches count too.
+            (
+                vec![volume],
+                vec![
+                    Down(3, 0.0),
+                    Wheel(0.1, 1, 0),
+                    Wheel(0.15, 1, 0),
+                    Wheel(0.2, 0, -1),
+                    Up(3, 0.3),
+                ],
+                vec![S, S, S, S, S],
+                vec![
+                    Effect::Step(Step::VolumeUp),
+                    Effect::Step(Step::VolumeUp),
+                    Effect::Step(Step::VolumeDown),
+                ],
+            ),
+            // Switch Spaces: at most one switch per interval.
+            (
+                vec![sp_scroll],
+                vec![
+                    Down(3, 0.0),
+                    Wheel(0.1, -1, 0),
+                    Wheel(0.2, -1, 0),
+                    Wheel(0.5, -1, 0),
+                    Up(3, 0.6),
+                ],
+                vec![S, S, S, S, S],
+                vec![
+                    Effect::Step(Step::SpaceRight),
+                    Effect::Step(Step::SpaceRight),
+                ],
+            ),
+            // Desktop & Launchpad: once per direction (both are toggles).
+            (
+                vec![desk],
+                vec![
+                    Down(3, 0.0),
+                    Wheel(0.1, 1, 0),
+                    Wheel(0.2, 1, 0),
+                    Wheel(0.3, -1, 0),
+                    Up(3, 0.6),
+                ],
+                vec![S, S, S, S, S],
+                vec![run("launchpad"), run("show_desktop")],
+            ),
+            // Scroll with no scroll binding passes; the release still clicks.
+            (vec![click], vec![Wheel(0.0, 1, 0)], vec![P], vec![]),
+            (
+                vec![click, nav],
+                vec![Down(3, 0.0), Wheel(0.1, 1, 0), Up(3, 0.2)],
+                vec![S, P, S],
+                vec![run("mission_control")],
+            ),
+            // A scroll-only button, clicked: replayed. Dragged: a real drag.
+            (
+                vec![zoom],
+                vec![Down(3, 0.0), Up(3, 0.1)],
+                vec![S, S],
+                vec![replay(3)],
+            ),
+            (
+                vec![zoom],
+                vec![Down(3, 0.0), Drag(3, 0.1, 20.0, 0.0), Up(3, 0.2)],
+                vec![S, S, P],
+                vec![Effect::PressThrough(3, ORIGIN)],
+            ),
+            // "Middle click (default)" alone: the real click just passes.
+            (
+                vec![default],
+                vec![Down(3, 0.0), Up(3, 0.1)],
+                vec![P, P],
+                vec![],
+            ),
+            // ...and with a scroll binding it is replayed after a plain click.
+            (
+                vec![default, zoom],
+                vec![Down(3, 0.0), Up(3, 0.1)],
+                vec![S, S],
+                vec![replay(3)],
+            ),
+            // Tap disabled mid-drag: the pointer is given back.
+            (
+                vec![nav],
+                vec![Down(3, 0.0), Drag(3, 0.1, 20.0, 0.0), Reset, Up(3, 0.3)],
+                vec![S, S, None, P],
+                vec![Effect::Cursor(false), pan(20.0, 0.0), Effect::Cursor(true)],
+            ),
+        ];
+        for (i, (bindings, events, verdicts, effects)) in cases.into_iter().enumerate() {
+            let mut p = ButtonProcessor::new(&cfg(&bindings));
+            let (v, e) = feed(&mut p, &events);
+            assert_eq!(v, verdicts, "case {i} verdicts");
+            assert_eq!(e, effects, "case {i} effects");
+        }
+    }
+
     #[test]
     fn button_triggers() {
-        use Trigger::*;
+        use Trigger::{Click, DoubleClick, Hold};
         let click = (4, Click, "key:cmd+[");
         let double = (4, DoubleClick, "launcher");
         let hold = (4, Hold, "snap:maximize");
@@ -1102,6 +1667,10 @@ action = "app:com.apple.Safari"
             "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"snap:sideways\"\n",
             "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"app:\"\n",
             "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"dance\"\n",
+            // An action of the wrong kind for its trigger.
+            "[[mouse.buttons]]\nbutton = 4\ntrigger = \"drag\"\naction = \"launcher\"\n",
+            "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"drag_spaces\"\n",
+            "[[mouse.buttons]]\nbutton = 4\ntrigger = \"scroll\"\naction = \"mission_control\"\n",
         ];
         // Each is rejected, but only [mouse] falls back (see bad_mouse_section_only_resets_mouse).
         for b in bad {
@@ -1408,76 +1977,63 @@ action = "app:com.apple.Safari"
     }
 
     #[test]
-    fn capture_detects_the_trigger() {
+    fn capture_detects_click_drag_and_scroll() {
         use Trigger::*;
         #[derive(Clone, Copy)]
         enum C {
-            D(u8, f64),
-            U(u8, f64),
-            T(f64),
+            D(u8, f64, f64),
+            M(f64, f64),
+            W,
+            U(u8),
         }
         use C::*;
-        // (events, what each reports) with the default 250 ms hold / 260 ms window.
         type Reports = Vec<Option<(u8, Trigger)>>;
         let cases: Vec<(Vec<C>, Reports)> = vec![
-            // A click is reported once the double-click window is over.
+            // Press and release: click, reported on the release.
+            (vec![D(4, 10.0, 10.0), U(4)], vec![None, Some((4, Click))]),
+            // Small moves are still a click.
             (
-                vec![D(4, 0.0), U(4, 0.1), T(0.3), T(0.37)],
-                vec![None, None, None, Some((4, Click))],
+                vec![D(3, 0.0, 0.0), M(4.0, 4.0), U(3)],
+                vec![None, None, Some((3, Click))],
             ),
-            // Held past the hold time: hold, while still held; release says nothing.
+            // Past the drag threshold: drag, reported while held; release says nothing.
             (
-                vec![D(3, 0.0), T(0.2), T(0.25), U(3, 1.0)],
-                vec![None, None, Some((3, Hold)), None],
+                vec![D(3, 0.0, 0.0), M(5.0, 5.0), M(20.0, 0.0), U(3)],
+                vec![None, Some((3, Drag)), None, None],
             ),
-            // A late timer: released after the hold time is still a hold.
-            (vec![D(5, 0.0), U(5, 0.4)], vec![None, Some((5, Hold))]),
-            // Double-click: reported on the second press.
+            // A wheel notch while held: scroll.
             (
-                vec![D(4, 0.0), U(4, 0.08), D(4, 0.2), U(4, 0.25), T(1.0)],
-                vec![None, None, Some((4, DoubleClick)), None, None],
+                vec![D(5, 0.0, 0.0), W, W, U(5)],
+                vec![None, Some((5, Scroll)), None, None],
             ),
-            // Second press too late: the first was a click.
-            (
-                vec![D(4, 0.0), U(4, 0.05), D(4, 0.5)],
-                vec![None, None, Some((4, Click))],
-            ),
-            // Another button right after a click: the click stands.
-            (
-                vec![D(4, 0.0), U(4, 0.05), D(5, 0.1)],
-                vec![None, None, Some((4, Click))],
-            ),
+            // Moves and wheel without a button held mean nothing.
+            (vec![M(50.0, 0.0), W], vec![None, None]),
             // A second button while one is held is ignored.
             (
-                vec![D(4, 0.0), D(5, 0.05), U(5, 0.1), T(0.3)],
-                vec![None, None, None, Some((4, Hold))],
+                vec![D(4, 0.0, 0.0), D(5, 0.0, 0.0), U(5), U(4)],
+                vec![None, None, None, Some((4, Click))],
             ),
         ];
-        let cfg = MouseConfig::default();
         for (i, (events, want)) in cases.into_iter().enumerate() {
-            let mut c = CaptureDetector::new(&cfg);
-            let got: Vec<_> = events
+            let mut c = CaptureDetector::default();
+            let got: Reports = events
                 .iter()
                 .map(|e| match *e {
-                    D(b, t) => c.down(b, t),
-                    U(b, t) => c.up(b, t),
-                    T(t) => c.tick(t),
+                    D(b, x, y) => {
+                        c.down(b, x, y);
+                        None
+                    }
+                    M(x, y) => c.drag(x, y),
+                    W => c.scroll(),
+                    U(b) => c.up(b),
                 })
                 .collect();
             assert_eq!(got, want, "case {i}");
         }
-        // Deadlines follow the configured timings; reset forgets everything.
-        let mut c = CaptureDetector::new(&MouseConfig {
-            hold_ms: 400,
-            double_click_ms: 300,
-            ..MouseConfig::default()
-        });
-        c.down(4, 10.0);
-        assert!((c.next_deadline().unwrap() - 10.4).abs() < 1e-9);
-        c.up(4, 10.1);
-        assert!((c.next_deadline().unwrap() - 10.4).abs() < 1e-9);
+        let mut c = CaptureDetector::default();
+        c.down(4, 0.0, 0.0);
         c.reset();
-        assert_eq!((c.next_deadline(), c.tick(99.0)), (None, None));
+        assert_eq!(c.up(4), None);
     }
 
     #[test]
@@ -1492,6 +2048,40 @@ action = "app:com.apple.Safari"
         ] {
             assert_eq!(s.parse::<MouseAction>().unwrap().to_string(), s);
         }
+        // Every named action round-trips.
+        for (name, action) in NAMED_ACTIONS {
+            assert_eq!(&name.parse::<MouseAction>().unwrap(), action);
+            assert_eq!(action.to_string(), *name);
+        }
+    }
+
+    #[test]
+    fn old_and_new_triggers_load_together() {
+        use crate::config::KeysConfig;
+        // Bindings from earlier versions (double_click, hold) keep loading
+        // and working next to the new click / drag / scroll ones.
+        let text = "[[mouse.buttons]]\nbutton = 4\ntrigger = \"double_click\"\naction = \"launcher\"\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"hold\"\naction = \"key:cmd+[\"\n\n[[mouse.buttons]]\nbutton = 3\ntrigger = \"drag\"\naction = \"drag_spaces\"\n\n[[mouse.buttons]]\nbutton = 3\ntrigger = \"scroll\"\naction = \"scroll_volume\"\n";
+        let c = KeysConfig::from_toml(text).unwrap();
+        assert!(c.mouse.invalid.is_none(), "{:?}", c.mouse.invalid);
+        let triggers: Vec<Trigger> = c.mouse.buttons.iter().map(|b| b.trigger).collect();
+        assert_eq!(
+            triggers,
+            [
+                Trigger::DoubleClick,
+                Trigger::Hold,
+                Trigger::Drag,
+                Trigger::Scroll
+            ]
+        );
+        assert_eq!(
+            KeysConfig::from_toml(&c.to_toml().unwrap()).unwrap().mouse,
+            c.mouse
+        );
+        let mut p = ButtonProcessor::new(&c.mouse);
+        let mut out = Vec::new();
+        p.down(4, 0.0, ORIGIN, &mut out);
+        p.tick(0.3, &mut out);
+        assert_eq!(out, [run("key:cmd+[")]);
     }
 
     #[test]

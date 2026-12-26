@@ -23,7 +23,7 @@ use crate::config::{ConfigStore, KeysConfig};
 use crate::gecko::GeckoConfig;
 use crate::hotkeys::{self, Daemon};
 use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
-use crate::mouse::{CaptureDetector, MouseConfig};
+use crate::mouse::CaptureDetector;
 use crate::mouse_tap::MouseDaemon;
 use crate::pasteboard::PasteboardItem;
 use crate::shortcuts::{CG_FLAG_COMMAND, Modifiers, Shortcut};
@@ -358,7 +358,7 @@ pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
         keys_note: None,
         mouse: None,
         mouse_note: None,
-        capture: CaptureDetector::new(&MouseConfig::default()),
+        capture: CaptureDetector::default(),
         asked_trust: false,
         no_keys,
     };
@@ -724,44 +724,45 @@ pub extern "C" fn tb_keys_refresh() -> *mut c_char {
     out_json(&v)
 }
 
-/// Re-check only the mouse tap (leaves the keyboard tap and a held hyper
-/// key alone); the app calls it every few seconds, since Mac Mouse Fix's
-/// helper starting or quitting posts no workspace notification. Cheap and
-/// a no-op when nothing changed. Returns status JSON.
 /// The pointer entered (true) or left (false) Settings' button-capture
 /// field: while true the mouse tap lets presses through untouched, so
 /// existing bindings don't fire and the window sees the button.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_mouse_set_capturing(on: bool) {
     crate::mouse_tap::CAPTURING.store(on, Ordering::Relaxed);
-    with_state(|s| s.capture = CaptureDetector::new(&s.store.config.mouse));
+    with_state(|s| s.capture.reset());
 }
 
-/// Feed the capture field: `kind` 0 = button down, 1 = up, 2 = timer tick;
-/// `button` 3 = middle; `now` in seconds (NSEvent timestamps / system
-/// uptime). Returns `{"button":4,"trigger":"click"}` once a gesture is
-/// recognised, else `{"deadline":<when to tick>}` or `{}`.
+/// Feed the capture field: `kind` 0 = button down, 1 = up, 2 = drag (the
+/// pointer is at `x`, `y`, window points), 3 = wheel; `button` 3 = middle.
+/// Returns `{"button":4,"trigger":"click"|"drag"|"scroll"}` once a gesture
+/// is recognised, else `{}`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tb_mouse_capture(kind: u8, button: u8, now: f64) -> *mut c_char {
+pub extern "C" fn tb_mouse_capture(kind: u8, button: u8, x: f64, y: f64) -> *mut c_char {
     let v = with_state(|s| {
         let c = &mut s.capture;
         let done = match kind {
-            0 => c.down(button, now),
-            1 => c.up(button, now),
-            _ => c.tick(now),
+            0 => {
+                c.down(button, x, y);
+                None
+            }
+            1 => c.up(button),
+            2 => c.drag(x, y),
+            _ => c.scroll(),
         };
         match done {
             Some((button, trigger)) => json!({"button": button, "trigger": trigger}),
-            None => match c.next_deadline() {
-                Some(d) => json!({"deadline": d}),
-                None => json!({}),
-            },
+            None => json!({}),
         }
     })
     .unwrap_or_default();
     out_json(&v)
 }
 
+/// Re-check only the mouse tap (leaves the keyboard tap and a held hyper
+/// key alone); the app calls it every few seconds, since Mac Mouse Fix's
+/// helper starting or quitting posts no workspace notification. Cheap and
+/// a no-op when nothing changed. Returns status JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
     let v = with_state(|s| {

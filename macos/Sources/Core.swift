@@ -37,11 +37,10 @@ struct ActionResult: Decodable {
     var message: String?
 }
 
-/// What the button-capture field recognised, or when to ask again.
+/// What the button-capture field recognised, if anything yet.
 struct CaptureResult: Decodable {
     var button: Int?
     var trigger: String?
-    var deadline: Double?
 }
 
 struct KeysStatus: Decodable {
@@ -103,7 +102,7 @@ struct PerfConfig: Codable, Equatable {
 /// "app:<bundle id>", "launcher" or "clipboard".
 struct MouseBinding: Codable, Hashable {
     var button: Int
-    var trigger: String   // click | double_click | hold
+    var trigger: String   // click | drag | scroll (double_click | hold from older configs)
     var action: String
 }
 
@@ -216,9 +215,9 @@ enum Core {
     static func mouseRefresh() -> KeysStatus? { decode(KeysStatus.self, tb_mouse_refresh()) }
     /// The pointer is over the button-capture field: the tap lets presses through.
     static func mouseSetCapturing(_ on: Bool) { tb_mouse_set_capturing(on) }
-    /// kind 0 down, 1 up, 2 tick; `now` in NSEvent timestamp seconds (system uptime).
-    static func mouseCapture(kind: UInt8, button: UInt8, now: TimeInterval) -> CaptureResult? {
-        decode(CaptureResult.self, tb_mouse_capture(kind, button, now))
+    /// kind 0 down, 1 up, 2 drag (at x, y), 3 wheel.
+    static func mouseCapture(kind: UInt8, button: UInt8, x: Double, y: Double) -> CaptureResult? {
+        decode(CaptureResult.self, tb_mouse_capture(kind, button, x, y))
     }
     @discardableResult
     static func requestAccessibility() -> Bool { tb_request_accessibility() }
