@@ -1450,6 +1450,92 @@ mod tests {
         }
     }
 
+    /// Click, Click and Drag and Click and Scroll stacked on one button:
+    /// the first gesture of a press wins for the rest of it.
+    #[test]
+    fn stacked_triggers_on_one_button() {
+        let all = vec![
+            (4, Trigger::Click, "mission_control"),
+            (4, Trigger::Drag, "drag_navigate"),
+            (4, Trigger::Scroll, "scroll_swift"),
+        ];
+        let lines = Effect::Lines {
+            v: SWIFT_LINES,
+            h: 0,
+        };
+        type Case = (Vec<Ev>, Vec<Option<Verdict>>, Vec<Effect>);
+        let cases: Vec<Case> = vec![
+            // Press and release: the click action, on release.
+            (
+                vec![Down(4, 0.0), Up(4, 0.1)],
+                vec![S, S],
+                vec![run("mission_control")],
+            ),
+            // Drag: the drag action; release doesn't also click.
+            (
+                vec![Down(4, 0.0), Drag(4, 0.1, 10.0, 0.0), Up(4, 0.2)],
+                vec![S, S, S],
+                vec![
+                    Effect::Cursor(false),
+                    Effect::Pan { dx: 10.0, dy: 0.0 },
+                    Effect::Cursor(true),
+                ],
+            ),
+            // Scroll: the scroll action; release doesn't also click.
+            (
+                vec![Down(4, 0.0), Wheel(0.1, 1, 0), Up(4, 0.2)],
+                vec![S, S, S],
+                vec![lines.clone()],
+            ),
+            // Drag first, then the wheel: still the drag; the wheel scrolls
+            // normally (passes) and the scroll action doesn't run.
+            (
+                vec![
+                    Down(4, 0.0),
+                    Drag(4, 0.1, 10.0, 0.0),
+                    Wheel(0.2, 1, 0),
+                    Up(4, 0.3),
+                ],
+                vec![S, S, P, S],
+                vec![
+                    Effect::Cursor(false),
+                    Effect::Pan { dx: 10.0, dy: 0.0 },
+                    Effect::Cursor(true),
+                ],
+            ),
+            // Scroll first, then a drag: still the scroll; the pointer just
+            // moves (the drag passes) and no drag action starts.
+            (
+                vec![
+                    Down(4, 0.0),
+                    Wheel(0.1, 1, 0),
+                    Drag(4, 0.2, 30.0, 0.0),
+                    Wheel(0.3, 1, 0),
+                    Up(4, 0.4),
+                ],
+                vec![S, S, P, S, S],
+                vec![lines.clone(), lines.clone()],
+            ),
+            // Small wobble before the release is still a click.
+            (
+                vec![Down(4, 0.0), Drag(4, 0.05, 3.0, 2.0), Up(4, 0.1)],
+                vec![S, P, S],
+                vec![run("mission_control")],
+            ),
+        ];
+        for (i, (events, verdicts, effects)) in cases.into_iter().enumerate() {
+            let mut p = ButtonProcessor::new(&cfg(&all));
+            let (v, e) = feed(&mut p, &events);
+            assert_eq!(v, verdicts, "case {i} verdicts");
+            assert_eq!(e, effects, "case {i} effects");
+        }
+        // And the three on one button are a valid config.
+        let text = "[[mouse.buttons]]\nbutton = 4\ntrigger = \"click\"\naction = \"mission_control\"\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"drag\"\naction = \"drag_navigate\"\n\n[[mouse.buttons]]\nbutton = 4\ntrigger = \"scroll\"\naction = \"scroll_swift\"\n";
+        let c = crate::config::KeysConfig::from_toml(text).unwrap();
+        assert!(c.mouse.invalid.is_none(), "{:?}", c.mouse.invalid);
+        assert_eq!(c.mouse.buttons.len(), 3);
+    }
+
     #[test]
     fn button_triggers() {
         use Trigger::{Click, DoubleClick, Hold};
@@ -2106,6 +2192,42 @@ action = "app:com.apple.Safari"
         w.config.mouse.linear_wheel = true;
         store.save(&w.config, w.generation).unwrap();
         assert!(disk().mouse.linear_wheel);
+
+        // Bindings added from Settings the way Swift sends them (the whole
+        // config as JSON, one binding more per save) are all saved, three
+        // triggers stacked on one button included.
+        write("[mouse]\nreverse_wheel = true\nlinear_wheel = true\n");
+        let mut store = start();
+        for (trigger, action) in [
+            ("click", "mission_control"),
+            ("drag", "drag_spaces"),
+            ("scroll", "scroll_zoom"),
+        ] {
+            let w = open(&store);
+            let mut json = serde_json::to_value(&w.config).unwrap();
+            json["mouse"]["buttons"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"button": 4, "trigger": trigger, "action": action}));
+            let incoming: KeysConfig = serde_json::from_value(json).unwrap();
+            store.save(&incoming, w.generation).unwrap();
+        }
+        let d = disk();
+        let saved: Vec<(u8, Trigger)> = d
+            .mouse
+            .buttons
+            .iter()
+            .map(|b| (b.button, b.trigger))
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                (4, Trigger::Click),
+                (4, Trigger::Drag),
+                (4, Trigger::Scroll)
+            ]
+        );
+        assert!(d.mouse.reverse_wheel && d.mouse.linear_wheel);
 
         // Saves are atomic: no temporary file is left next to the config.
         let leftovers: Vec<_> = std::fs::read_dir(&dir)

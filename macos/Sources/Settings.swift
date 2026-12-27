@@ -12,7 +12,9 @@ final class SettingsModel: ObservableObject {
     @Published var error: String?
     @Published var historyCount = 0
     /// A row the capture field added that has no action yet (Mouse tab).
-    @Published var pending: PendingBinding?
+    /// Every capture waiting for its action, so capturing another trigger
+    /// never hides one that is still open.
+    @Published var pending: [PendingBinding] = []
     var onApplied: ((KeysConfig) -> Void)?
     private var monitor: Any?
     /// The core's config generation `config` was loaded at; sent with every
@@ -72,6 +74,7 @@ final class SettingsModel: ObservableObject {
                 onApplied?(config)
             }
             error = r.message
+            NSLog("tourbillon: settings not saved: \(r.message ?? "?")")
         }
         refreshStatus()
     }
@@ -107,7 +110,7 @@ final class SettingsModel: ObservableObject {
     /// Bind `action` to button + trigger, replacing any binding they already
     /// have (in place); nil removes it.
     func setMouse(_ button: Int, _ trigger: String, _ action: String?) {
-        if action != nil && pending == PendingBinding(button: button, trigger: trigger) { pending = nil }
+        if action != nil { pending.removeAll { $0 == PendingBinding(button: button, trigger: trigger) } }
         update { c in
             let same = { (m: MouseBinding) in m.button == button && m.trigger == trigger }
             let at = c.mouse.buttons.firstIndex(where: same)
@@ -797,12 +800,17 @@ final class ActionMenuPopup: NSObject {
     private var current: String?
     private init(_ pick: @escaping (String) -> Void) { self.pick = pick }
 
+    /// The open (or last) popup. Menu items only hold their target weakly
+    /// and AppKit may send the chosen item's action after `popUp` returned,
+    /// so the handler must outlive the call, or the choice is lost.
+    private static var live: ActionMenuPopup?
+
     static func show(_ entries: [ActionEntry], current: String?, pick: @escaping (String) -> Void) {
         let handler = ActionMenuPopup(pick)
         handler.current = current
+        live = handler
         let menu = handler.build(entries)
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)   // returns when it closes
-        withExtendedLifetime(handler) {}
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
     private func build(_ entries: [ActionEntry]) -> NSMenu {
@@ -828,7 +836,9 @@ final class ActionMenuPopup: NSObject {
     }
 
     @objc private func fire(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String { pick(id) }
+        guard let id = sender.representedObject as? String else { return }
+        NSLog("tourbillon: mouse action chosen: \(id)")
+        pick(id)
     }
 }
 
@@ -854,7 +864,9 @@ struct MouseTab: View {
         guard !locked else { return }
         model.stopRecording()
         let current = model.mouseAction(button, trigger)
-        if current == nil { model.pending = PendingBinding(button: button, trigger: trigger) }
+        let p = PendingBinding(button: button, trigger: trigger)
+        if current == nil && !model.pending.contains(p) { model.pending.append(p) }
+        NSLog("tourbillon: mouse capture: button \(button) \(trigger) (current: \(current ?? "none"))")
         ActionMenuPopup.show(mouseActionCatalog(trigger: trigger), current: current) { pick($0, button: button, trigger: trigger) }
     }
 
@@ -864,7 +876,7 @@ struct MouseTab: View {
         for b in model.config.mouse.buttons where !(by[b.button]?.contains { $0.0 == b.trigger } ?? false) {
             by[b.button, default: []].append((b.trigger, b.action))
         }
-        if let p = model.pending, !(by[p.button]?.contains { $0.0 == p.trigger } ?? false) {
+        for p in model.pending where !(by[p.button]?.contains { $0.0 == p.trigger } ?? false) {
             by[p.button, default: []].append((p.trigger, nil))
         }
         let rank = { (t: String) in mouseTriggerOrder.firstIndex(of: t) ?? 99 }
@@ -941,7 +953,9 @@ struct MouseTab: View {
                             HStack(spacing: 10) {
                                 Button {
                                     if model.recording == target { model.stopRecording() }
-                                    if action == nil { model.pending = nil } else { model.setMouse(button, trigger, nil) }
+                                    if action == nil {
+                                        model.pending.removeAll { $0 == PendingBinding(button: button, trigger: trigger) }
+                                    } else { model.setMouse(button, trigger, nil) }
                                 } label: {
                                     Image(systemName: "minus").font(.system(size: 10, weight: .bold))
                                         .frame(width: 18, height: 18)
