@@ -1,4 +1,4 @@
-// The Settings window: General, App Shortcuts, Snapping, Clipboard, Mouse, Performance.
+// The Settings window: a sidebar with General, App Shortcuts, Snapping, Clipboard, Mouse, Performance.
 // Edits ~/.config/tourbillon/shortcuts.toml through the Rust core.
 import AppKit
 import ServiceManagement
@@ -1106,55 +1106,93 @@ final class ButtonCaptureNSView: NSView {
     }
 }
 
-/// Monochrome tab switcher (the selected tab is an inverted pill).
-struct TabBar: View {
+/// The Settings pages: id, title, SF Symbol.
+let settingsPages: [(String, String, String)] = [
+    ("general", "General", "gearshape"),
+    ("apps", "App Shortcuts", "square.grid.2x2"),
+    ("snap", "Snapping", "rectangle.split.2x1"),
+    ("clip", "Clipboard", "doc.on.clipboard"),
+    ("mouse", "Mouse", "computermouse"),
+    ("perf", "Performance", "gauge.with.dots.needle.33percent"),
+]
+
+/// Left sidebar, System Settings style but monochrome: the selected page
+/// is an inverted (primary-filled) row, never the blue accent.
+struct SettingsSidebar: View {
     @Binding var tab: String
-    let tabs = [("general", "General"), ("apps", "App Shortcuts"), ("snap", "Snapping"), ("clip", "Clipboard"), ("mouse", "Mouse"), ("perf", "Performance")]
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(tabs, id: \.0) { t in
-                let on = tab == t.0
-                Button { tab = t.0 } label: {
-                    Text(t.1)
-                        .font(.system(size: 12, weight: on ? .medium : .regular))
-                        .foregroundStyle(on ? Color(nsColor: .windowBackgroundColor) : Color.secondary)
-                        .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.primary : Color.clear))
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(settingsPages, id: \.0) { p in
+                let on = tab == p.0
+                Button { tab = p.0 } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: p.2)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 18)
+                        Text(p.1).font(.system(size: 13, weight: on ? .medium : .regular))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(on ? Color(nsColor: .windowBackgroundColor) : Color.primary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.primary : Color.clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
+            Spacer()
         }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+        .padding(.horizontal, 10)
+        .padding(.top, 12)
+        .frame(width: 190)
+        .frame(maxHeight: .infinity)
+        .background(Color.primary.opacity(0.04))
     }
 }
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @Binding var tab: String
+    var title: String { settingsPages.first { $0.0 == tab }?.1 ?? "General" }
     var body: some View {
-        VStack(spacing: 0) {
-            TabBar(tab: $tab)
-                .padding(.top, 10)
-                .padding(.bottom, 2)
-            Group {
-                switch tab {
-                case "apps": AppsTab(model: model)
-                case "snap": SnapTab(model: model)
-                case "clip": ClipboardTab(model: model)
-                case "mouse": MouseTab(model: model)
-                case "perf": PerfTab(model: model)
-                default: GeneralTab(model: model)
+        HStack(spacing: 0) {
+            SettingsSidebar(tab: $tab)
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .font(.system(size: 20, weight: .semibold))
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+                    .padding(.bottom, 2)
+                Group {
+                    switch tab {
+                    case "apps": AppsTab(model: model)
+                    case "snap": SnapTab(model: model)
+                    case "clip": ClipboardTab(model: model)
+                    case "mouse": MouseTab(model: model)
+                    case "perf": PerfTab(model: model)
+                    default: GeneralTab(model: model)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 440, idealHeight: 540)
+        .frame(minWidth: 680, idealWidth: 760, maxWidth: 1200, minHeight: 460, idealHeight: 580, maxHeight: 1100)
         .tint(Color(white: 0.55))
         .onChange(of: tab) { model.stopRecording() }
     }
 }
 
-final class TabState: ObservableObject { @Published var tab = "general" }
+/// The selected page, kept across opens and launches.
+final class TabState: ObservableObject {
+    @Published var tab: String {
+        didSet { UserDefaults.standard.set(tab, forKey: "settingsTab") }
+    }
+    init() {
+        let saved = UserDefaults.standard.string(forKey: "settingsTab") ?? "general"
+        tab = settingsPages.contains { $0.0 == saved } ? saved : "general"
+    }
+}
 
 struct SettingsRoot: View {
     @ObservedObject var model: SettingsModel
@@ -1166,15 +1204,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     let model = SettingsModel()
     let tabs = TabState()
     lazy var window: NSWindow = {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 540),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 580),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = "Tourbillon Settings"
         w.isReleasedWhenClosed = false
         w.contentViewController = NSHostingController(rootView: SettingsRoot(model: model, state: tabs))
-        w.setContentSize(NSSize(width: 560, height: 540))
+        w.setContentSize(NSSize(width: 760, height: 580))
+        w.contentMinSize = NSSize(width: 680, height: 460)
+        w.contentMaxSize = NSSize(width: 1200, height: 1100)
         w.center()
         w.delegate = self
-        w.setFrameAutosaveName("TourbillonSettings")
+        w.setFrameAutosaveName("TourbillonSettingsSidebar")   // new name: the old frame was the narrow tab-bar size
         return w
     }()
 
