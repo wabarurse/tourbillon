@@ -251,8 +251,12 @@ pub enum MouseAction {
     Launchpad,
     Back,
     Forward,
-    /// The button's own click (e.g. a middle click), as if unbound.
+    /// The button's own click, as if unbound (older configs).
     DefaultClick,
+    /// A middle (button 3) click.
+    MiddleClick,
+    MoveLeftSpace,
+    MoveRightSpace,
     /// Drag up = Mission Control, down = App Exposé, left/right = Spaces.
     DragSpaces,
     /// Drag pans the content under the pointer.
@@ -260,7 +264,17 @@ pub enum MouseAction {
     /// Scroll one way = Launchpad, the other = Show Desktop.
     ScrollDesktopLaunchpad,
     ScrollZoom,
+    /// "Move Between Spaces".
     ScrollSpaces,
+    /// The wheel scrolls sideways.
+    ScrollHorizontal,
+    /// A two-finger rotate gesture.
+    ScrollRotate,
+    /// Much farther per notch ("Swift Scroll").
+    ScrollSwift,
+    /// A few pixels per notch ("Precise Scroll").
+    ScrollPrecise,
+    /// Not in Mac Mouse Fix's menu any more; older configs keep it.
     ScrollVolume,
 }
 
@@ -277,6 +291,9 @@ const NAMED_ACTIONS: &[(&str, MouseAction)] = &[
     ("back", MouseAction::Back),
     ("forward", MouseAction::Forward),
     ("default_click", MouseAction::DefaultClick),
+    ("middle_click", MouseAction::MiddleClick),
+    ("move_left_space", MouseAction::MoveLeftSpace),
+    ("move_right_space", MouseAction::MoveRightSpace),
     ("drag_spaces", MouseAction::DragSpaces),
     ("drag_navigate", MouseAction::DragNavigate),
     (
@@ -285,6 +302,10 @@ const NAMED_ACTIONS: &[(&str, MouseAction)] = &[
     ),
     ("scroll_zoom", MouseAction::ScrollZoom),
     ("scroll_spaces", MouseAction::ScrollSpaces),
+    ("scroll_horizontal", MouseAction::ScrollHorizontal),
+    ("scroll_rotate", MouseAction::ScrollRotate),
+    ("scroll_swift", MouseAction::ScrollSwift),
+    ("scroll_precise", MouseAction::ScrollPrecise),
     ("scroll_volume", MouseAction::ScrollVolume),
 ];
 
@@ -295,6 +316,10 @@ impl MouseAction {
             Self::ScrollDesktopLaunchpad
             | Self::ScrollZoom
             | Self::ScrollSpaces
+            | Self::ScrollHorizontal
+            | Self::ScrollRotate
+            | Self::ScrollSwift
+            | Self::ScrollPrecise
             | Self::ScrollVolume => ActionKind::Scroll,
             _ => ActionKind::Click,
         }
@@ -472,6 +497,12 @@ pub const DRAG_GESTURE_PX: f64 = 40.0;
 pub const SPACE_STEP_INTERVAL: f64 = 0.35;
 /// Magnification per wheel notch for "Zoom In or Out".
 pub const ZOOM_PER_TICK: f64 = 0.1;
+/// Degrees per wheel notch for "Rotate".
+pub const ROTATE_PER_TICK: f64 = 4.0;
+/// Lines per notch for "Swift Scroll" (four times the default notch).
+pub const SWIFT_LINES: i64 = 12;
+/// Pixels per notch for "Precise Scroll".
+pub const PRECISE_PX: i64 = 4;
 /// IOHIDEventPhaseBits of a synthetic pinch gesture.
 pub const PHASE_BEGAN: i64 = 1;
 pub const PHASE_CHANGED: i64 = 2;
@@ -519,6 +550,16 @@ pub enum Effect {
         amount: f64,
         phase: i64,
     },
+    /// A rotate gesture event (degrees).
+    Rotate {
+        amount: f64,
+        phase: i64,
+    },
+    /// Scroll by whole lines (positive = up / left).
+    Lines {
+        v: i64,
+        h: i64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -557,6 +598,7 @@ enum Phase {
         dir: i64,
         last_step: f64,
         zooming: bool,
+        rotating: bool,
     },
 }
 
@@ -628,8 +670,11 @@ impl ButtonProcessor {
         let Some(b) = self.bindings.get(&button) else {
             return Verdict::Pass;
         };
-        // Only "its own click" bound: nothing to do, the real press passes.
-        if !b.waits() && b.click == Some(MouseAction::DefaultClick) {
+        // Only "its own click" bound (a middle click on the middle button
+        // too): nothing to do, the real press passes.
+        let own_click = b.click == Some(MouseAction::DefaultClick)
+            || (button == 3 && b.click == Some(MouseAction::MiddleClick));
+        if !b.waits() && own_click {
             return Verdict::Pass;
         }
         match self.phases.get(&button).copied() {
@@ -649,8 +694,8 @@ impl ButtonProcessor {
                     self.phases
                         .insert(button, Phase::Down { since: now, press });
                 } else {
-                    if let Some(a) = &b.click {
-                        out.push(Effect::Run(a.clone()));
+                    if b.click.is_some() {
+                        out.push(click_or_replay(b, button, press));
                     }
                     self.phases.insert(button, Phase::Fired);
                 }
@@ -728,13 +773,14 @@ impl ButtonProcessor {
             .scroll
             .clone()
             .expect("filtered above");
-        let (mut dir, mut last_step, mut zooming) = match self.phases[&button] {
+        let (mut dir, mut last_step, mut zooming, mut rotating) = match self.phases[&button] {
             Phase::ScrollAction {
                 dir,
                 last_step,
                 zooming,
-            } => (dir, last_step, zooming),
-            _ => (0, f64::NEG_INFINITY, false),
+                rotating,
+            } => (dir, last_step, zooming, rotating),
+            _ => (0, f64::NEG_INFINITY, false, false),
         };
         let notch = if v != 0 { v } else { h };
         if notch != 0 {
@@ -772,6 +818,32 @@ impl ButtonProcessor {
                         last_step = now;
                     }
                 }
+                MouseAction::ScrollRotate => {
+                    if !rotating {
+                        out.push(Effect::Rotate {
+                            amount: 0.0,
+                            phase: PHASE_BEGAN,
+                        });
+                        rotating = true;
+                    }
+                    out.push(Effect::Rotate {
+                        amount: notch as f64 * ROTATE_PER_TICK,
+                        phase: PHASE_CHANGED,
+                    });
+                }
+                // Vertical notches scroll sideways (down = right).
+                MouseAction::ScrollHorizontal => out.push(Effect::Lines {
+                    v: 0,
+                    h: notch * i64::from(DEFAULT_WHEEL_LINES),
+                }),
+                MouseAction::ScrollSwift => out.push(Effect::Lines {
+                    v: v * SWIFT_LINES,
+                    h: h * SWIFT_LINES,
+                }),
+                MouseAction::ScrollPrecise => out.push(Effect::Pan {
+                    dx: (h * PRECISE_PX) as f64,
+                    dy: (v * PRECISE_PX) as f64,
+                }),
                 MouseAction::ScrollVolume => {
                     out.push(Effect::Step(if notch > 0 {
                         Step::VolumeUp
@@ -789,6 +861,7 @@ impl ButtonProcessor {
                 dir,
                 last_step,
                 zooming,
+                rotating,
             },
         );
         Verdict::Swallow
@@ -872,10 +945,22 @@ impl ButtonProcessor {
 fn end_gesture(phase: Phase, out: &mut Vec<Effect>) {
     match phase {
         Phase::DragAction { .. } => out.push(Effect::Cursor(true)),
-        Phase::ScrollAction { zooming: true, .. } => out.push(Effect::Magnify {
-            amount: 0.0,
-            phase: PHASE_ENDED,
-        }),
+        Phase::ScrollAction {
+            zooming, rotating, ..
+        } => {
+            if zooming {
+                out.push(Effect::Magnify {
+                    amount: 0.0,
+                    phase: PHASE_ENDED,
+                });
+            }
+            if rotating {
+                out.push(Effect::Rotate {
+                    amount: 0.0,
+                    phase: PHASE_ENDED,
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -1000,6 +1085,7 @@ fn click_or_replay(b: &ButtonBindings, button: u8, press: Press) -> Effect {
     match &b.click {
         // "Default click" is the button's own click.
         Some(MouseAction::DefaultClick) => Effect::Replay(button, press),
+        Some(MouseAction::MiddleClick) => Effect::Replay(3, press),
         Some(a) => Effect::Run(a.clone()),
         None => Effect::Replay(button, press),
     }
@@ -1104,6 +1190,13 @@ mod tests {
         let sp_scroll = (3, Scroll, "scroll_spaces");
         let desk = (3, Scroll, "scroll_desktop_launchpad");
         let default = (3, Click, "default_click");
+        let middle3 = (3, Click, "middle_click");
+        let middle4 = (4, Click, "middle_click");
+        let rotate = (3, Scroll, "scroll_rotate");
+        let horiz = (3, Scroll, "scroll_horizontal");
+        let swift = (3, Scroll, "scroll_swift");
+        let precise = (3, Scroll, "scroll_precise");
+        let rot = |amount, phase| Effect::Rotate { amount, phase };
         let pan = |dx, dy| Effect::Pan { dx, dy };
         let mag = |amount, phase| Effect::Magnify { amount, phase };
         type Case = (
@@ -1292,6 +1385,54 @@ mod tests {
                 vec![Down(3, 0.0), Up(3, 0.1)],
                 vec![S, S],
                 vec![replay(3)],
+            ),
+            // Middle Click on the middle button: the real click passes.
+            (
+                vec![middle3],
+                vec![Down(3, 0.0), Up(3, 0.1)],
+                vec![P, P],
+                vec![],
+            ),
+            // Middle Click on button 4: a middle click is posted (on press).
+            (
+                vec![middle4],
+                vec![Down(4, 0.0), Up(4, 0.1)],
+                vec![S, S],
+                vec![Effect::Replay(3, ORIGIN)],
+            ),
+            // Rotate: a rotation gesture, like zoom.
+            (
+                vec![rotate],
+                vec![Down(3, 0.0), Wheel(0.1, 1, 0), Up(3, 0.3)],
+                vec![S, S, S],
+                vec![
+                    rot(0.0, PHASE_BEGAN),
+                    rot(ROTATE_PER_TICK, PHASE_CHANGED),
+                    rot(0.0, PHASE_ENDED),
+                ],
+            ),
+            // Horizontal Scroll: a vertical notch scrolls sideways.
+            (
+                vec![horiz],
+                vec![Down(3, 0.0), Wheel(0.1, -1, 0), Up(3, 0.3)],
+                vec![S, S, S],
+                vec![Effect::Lines { v: 0, h: -3 }],
+            ),
+            // Swift Scroll: many lines per notch; Precise: a few pixels.
+            (
+                vec![swift],
+                vec![Down(3, 0.0), Wheel(0.1, 1, 0), Up(3, 0.3)],
+                vec![S, S, S],
+                vec![Effect::Lines {
+                    v: SWIFT_LINES,
+                    h: 0,
+                }],
+            ),
+            (
+                vec![precise],
+                vec![Down(3, 0.0), Wheel(0.1, -1, 0), Up(3, 0.3)],
+                vec![S, S, S],
+                vec![pan(0.0, -(PRECISE_PX as f64))],
             ),
             // Tap disabled mid-drag: the pointer is given back.
             (

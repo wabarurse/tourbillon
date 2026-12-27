@@ -137,14 +137,6 @@ pub fn gecko_running() -> bool {
     app_running("app.gecko.Gecko")
 }
 
-/// Mac Mouse Fix's helper: the process that taps mouse events (its main
-/// app is only the settings window).
-pub const MAC_MOUSE_FIX_HELPER: &str = "com.nuebling.mac-mouse-fix.helper";
-
-pub fn mac_mouse_fix_running() -> bool {
-    app_running(MAC_MOUSE_FIX_HELPER)
-}
-
 fn extra_bindings(cfg: &KeysConfig) -> Vec<(Shortcut, u32)> {
     vec![
         (cfg.launcher.hotkey, HOTKEY_LAUNCHER),
@@ -186,20 +178,12 @@ impl State {
         false
     }
 
-    /// Start, update or stop the mouse tap to match `[mouse]` and the
-    /// environment. It pauses while Gecko or Mac Mouse Fix runs so the two
-    /// never rewrite the same events.
+    /// Start, update or stop the mouse tap to match `[mouse]` and
+    /// Accessibility. Other apps are never checked for.
     fn sync_mouse(&mut self) {
         let want = !self.no_keys && self.store.config.mouse.wants_tap();
         let blocker = if !want {
             None
-        } else if mac_mouse_fix_running() {
-            Some("Paused: Mac Mouse Fix is running, so Tourbillon's mouse settings do nothing. Open Mac Mouse Fix and turn off “Enable Mac Mouse Fix” (closing its window doesn't stop it). Tourbillon takes over within a few seconds.".to_string())
-        } else if gecko_running() {
-            Some(
-                "Paused: Gecko is running. Quit Gecko to use Tourbillon's mouse settings."
-                    .to_string(),
-            )
         } else if !self.trusted() {
             Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
         } else {
@@ -707,7 +691,7 @@ pub extern "C" fn tb_set_hotkey_callback(cb: Option<extern "C" fn(u32)>) {
     HOTKEY_CB.store(p, Ordering::SeqCst);
 }
 
-/// Re-check Gecko / Mac Mouse Fix / Accessibility and start or stop both
+/// Re-check Gecko (keyboard only) / Accessibility and start or stop both
 /// taps. Returns status JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_keys_refresh() -> *mut c_char {
@@ -760,9 +744,9 @@ pub extern "C" fn tb_mouse_capture(kind: u8, button: u8, x: f64, y: f64) -> *mut
 }
 
 /// Re-check only the mouse tap (leaves the keyboard tap and a held hyper
-/// key alone); the app calls it every few seconds, since Mac Mouse Fix's
-/// helper starting or quitting posts no workspace notification. Cheap and
-/// a no-op when nothing changed. Returns status JSON.
+/// key alone): the app calls it while the tap should run but doesn't yet,
+/// e.g. until Accessibility is granted. A no-op when nothing changed.
+/// Returns status JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
     let v = with_state(|s| {

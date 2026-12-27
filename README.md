@@ -198,7 +198,7 @@ extras = []                 # thermal, fan, load, procs
 [mouse]
 reverse_wheel = false       # flip mouse wheels only; trackpads and Magic Mouse are untouched
 linear_wheel = false        # every notch scrolls exactly wheel_lines: no acceleration, no inertia
-wheel_lines = 3             # 3 lines = 30 px, like a slow notch in Mac Mouse Fix at medium speed
+wheel_lines = 3             # 3 lines = 30 px per notch
 hold_ms = 250               # for older double_click / hold bindings
 double_click_ms = 260
 
@@ -212,14 +212,18 @@ Actions per trigger:
 
 | Trigger | Actions |
 |---|---|
-| `click` | `look_up` (Look Up; Quick Look in Finder), `smart_zoom`, `mission_control`, `app_expose`, `show_desktop`, `launchpad` (Apps on macOS 26), `back`, `forward`, `default_click` (the button's own click), `key:<shortcut>`, `snap:<action>`, `app:<bundle id>`, `launcher`, `clipboard` |
-| `drag` | `drag_spaces` (up = Mission Control, down = App Exposé, left/right = switch Space), `drag_navigate` (drag pans the content) |
-| `scroll` | `scroll_desktop_launchpad`, `scroll_zoom` (pinch zoom), `scroll_spaces`, `scroll_volume` |
+| `click` | `look_up` (Look Up; Quick Look in Finder), `smart_zoom`, `middle_click`, `back`, `forward`, `mission_control`, `app_expose` (Application Windows), `show_desktop`, `launchpad` (Apps on macOS 26), `move_left_space`, `move_right_space`, `key:<shortcut>` |
+| `drag` | `drag_spaces` (up = Mission Control, down = Application Windows, left/right = switch Space), `drag_navigate` (drag pans the content) |
+| `scroll` | `scroll_desktop_launchpad`, `scroll_spaces`, `scroll_zoom` (pinch zoom), `scroll_horizontal`, `scroll_rotate`, `scroll_swift` (12 lines a notch), `scroll_precise` (4 px a notch) |
+
+These are Mac Mouse Fix 3.1.0's menus. Older configs may also use `snap:<action>`, `app:<bundle id>`,
+`launcher`, `clipboard`, `default_click` and `scroll_volume`: they still load and work, but Settings no
+longer offers them.
 
 In Settings › Mouse, hover the "+" area and click, drag or scroll with a button to add a binding.
-Mission Control, App Exposé, Show Desktop, Look Up and switching Spaces press the keyboard shortcut macOS
+Mission Control, Application Windows, Show Desktop, Look Up and switching Spaces press the keyboard shortcut macOS
 has for them (if one is off or unbound, it is turned on with an out-of-reach key first, like Mac Mouse
-Fix). Smart Zoom and pinch zoom are synthetic gesture events, volume is the media key.
+Fix). Smart Zoom, zoom and rotate are synthetic gesture events.
 
 A wheel tick is an event with `IsContinuous == 0`, no scroll phase and no momentum phase; it is edited in
 place by an HID-level event tap (its own thread, separate from the keyboard tap). Buttons without a
@@ -237,9 +241,9 @@ file so you can redo it. Every save rewrites the whole file, though: comments an
 know are dropped (except inside an invalid `[mouse]`, see above). Saves are atomic (a temporary file, synced,
 renamed over the old one), keep the file's permissions, and write through a symlinked `shortcuts.toml` to
 its target; a symlink to a missing file is refused. A file that doesn't parse is never written (Retry
-re-reads it; until then the app keeps its current settings). The mouse tap pauses while Mac Mouse Fix (`com.nuebling.mac-mouse-fix.helper`,
-checked every 3 s) or Gecko runs, and needs only Accessibility. Keys pressed by a button are not seen by Tourbillon's own shortcuts: bind `snap:` /
-`app:` / `launcher` directly instead.
+re-reads it; until then the app keeps its current settings). The mouse tap doesn't look for other apps;
+it needs only Accessibility. If another mouse tool (e.g. Mac Mouse Fix) also remaps the same buttons or
+the wheel, turn one of them off. Keys pressed by a button are not seen by Tourbillon's own shortcuts.
 
 Clipboard history and usage counts live in `~/Library/Application Support/Tourbillon/` (images are kept
 in memory only).
@@ -248,8 +252,8 @@ in memory only).
 launcher hotkeys in it (so `hyper+space` works too). It stays paused while Gecko is running (and resumes
 when Gecko quits), and until Accessibility is granted to Tourbillon.app. Don't run `tourbillon-keys run`
 at the same time. Caps Lock's remap is undone when the app quits. The app never sends Escape for a lone Caps tap
-(`hyper_tap_escape` only affects `tourbillon-keys`). A menu bar icon offers Open Launcher, Clipboard History,
-Settings… and Quit.
+(`hyper_tap_escape` only affects `tourbillon-keys`). The menu bar icon offers Settings… and Quit Tourbillon
+(the launcher and clipboard keep their hotkeys).
 
 Testing knobs: `--no-keys` (no tap, no caps remap), `--show[=query]`, `--settings[=tab]`,
 `TOURBILLON_CONFIG=/path/shortcuts.toml`, `TOURBILLON_DATA_DIR=…`, `TOURBILLON_SLOW=8` (slow-motion

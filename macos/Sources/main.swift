@@ -32,11 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PerfModel.shared.config = Core.config()?.perf ?? .defaults
 
         let si = StatusItemController()
-        // Defer so the menu has closed (and focus settled) before the panel opens.
-        // Wait until menu tracking has fully ended, otherwise the panel loses key
-        // status as the menu closes and hides itself again.
-        si.onLauncher = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.search) } }
-        si.onClipboard = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.clip) } }
         si.onSettings = { [weak self] in self?.showSettings(nil) }
         statusItem = si
         settings.model.onApplied = { [weak self] c in
@@ -51,15 +46,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self, !noKeys else { return }
             if !Core.keysRunning() && AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
-            // Every tick: Mac Mouse Fix's helper is a UI element app, so no
-            // workspace launch/quit notification tells us when it starts or
-            // stops. This only touches the mouse tap (a held hyper key is
-            // never reset) and is a no-op when nothing changed.
-            let before = self.settings.model.status
-            let s = Core.mouseRefresh()
-            // refreshStatus also reloads Settings when the core re-read the file.
-            if s?.mouse_running != before?.mouse_running || s?.mouse_note != before?.mouse_note
-                || self.settings.model.isStale {
+            // The mouse tap needs Accessibility too: start it once granted
+            // (mouse only, so a held hyper key is never reset).
+            if AXIsProcessTrusted(), let st = Core.keysStatus(), st.mouse_wanted == true, st.mouse_running != true {
+                Core.mouseRefresh()
+                self.settings.model.refreshStatus()
+            } else if self.settings.model.isStale {
+                // The core re-read the file (Retry, Gecko): reload Settings.
                 self.settings.model.refreshStatus()
             }
         })

@@ -6,7 +6,7 @@
 //!   keys", read with the private `CGSGetSymbolicHotKeyValue`). When one is
 //!   off or unbound it is enabled and given an out-of-reach key first, like
 //!   MMF's `SymbolicHotKeys.m`.
-//! * Smart Zoom and pinch zoom are synthetic gesture events (MMF's
+//! * Smart Zoom, pinch zoom and rotate are synthetic gesture events (MMF's
 //!   `TouchSimulator.m`).
 //! * Volume is the media key's system-defined event.
 //! * Launchpad opens the Launchpad app, or Apps on macOS 26 (which replaced
@@ -141,6 +141,27 @@ pub fn magnify(amount: f64, phase: i64) {
         CGEvent::set_integer_value_field(Some(&e), CGEventField(132), phase);
         CGEvent::set_double_value_field(Some(&e), CGEventField(113), amount);
         post_marked(&e, CGEventTapLocation::HIDEventTap);
+    }
+}
+
+/// One event of a rotate gesture (degrees).
+pub fn rotate(degrees: f64, phase: i64) {
+    if let Some(e) = CGEvent::new(None) {
+        CGEvent::set_type(Some(&e), CGEventType(29)); // NSEventTypeGesture
+        CGEvent::set_integer_value_field(Some(&e), CGEventField(110), 5); // kIOHIDEventTypeRotation
+        CGEvent::set_double_value_field(Some(&e), CGEventField(114), degrees);
+        CGEvent::set_integer_value_field(Some(&e), CGEventField(132), phase);
+        post_marked(&e, CGEventTapLocation::HIDEventTap);
+    }
+}
+
+/// Scroll by whole lines (positive = up / left), like a wheel.
+pub fn scroll_lines(v: i64, h: i64) {
+    let clamp = |n: i64| n.clamp(-1000, 1000) as i32;
+    if let Some(e) =
+        CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 2, clamp(v), clamp(h), 0)
+    {
+        post_marked(&e, CGEventTapLocation::SessionEventTap);
     }
 }
 

@@ -153,7 +153,7 @@ final class SettingsModel: ObservableObject {
             guard let self, let t = self.recording else { return e }
             if e.keyCode == 53 { self.stopRecording(); return nil }                // Esc: cancel
             if e.keyCode == 51 || e.keyCode == 117 {                             // ⌫: clear
-                // (For mouse bindings ⌫ only cancels: Esc and Delete are under "Special key".)
+                // (For mouse bindings ⌫ only cancels.)
                 if t.hasPrefix("app:") || t.hasPrefix("snap:") { self.setBinding(t, nil) }
                 self.stopRecording(); return nil
             }
@@ -676,44 +676,45 @@ struct PendingBinding: Equatable {
 
 /// One entry of a mouse action menu (the row dropdowns and the popup
 /// after a capture share it).
-indirect enum ActionEntry {
+enum ActionEntry {
     case action(String, String)          // action string, title
-    case submenu(String, [ActionEntry])
     case divider
     case recordKey                       // "key:" → record a shortcut
-    case chooseApp                       // "app:" → pick an app
 }
 
+/// Labels, as in Mac Mouse Fix 3.1.0's English strings. The last line holds
+/// actions older configs may still use (shown on their rows, not offered).
 let namedMouseActions: [String: String] = [
-    "default_click": "Middle click (default)",
-    "look_up": "Look Up & Quick Look", "smart_zoom": "Smart Zoom",
-    "mission_control": "Mission Control", "app_expose": "App Exposé",
-    "show_desktop": "Show Desktop", "launchpad": "Launchpad",
+    "look_up": "Look Up & Quick Look", "smart_zoom": "Smart Zoom", "middle_click": "Middle Click",
     "back": "Back", "forward": "Forward",
-    "launcher": "Open launcher", "clipboard": "Clipboard history",
+    "mission_control": "Mission Control", "app_expose": "Application Windows", "show_desktop": "Show Desktop",
+    "launchpad": "Launchpad",
+    "move_left_space": "Move Left a Space", "move_right_space": "Move Right a Space",
     "drag_spaces": "Spaces & Mission Control", "drag_navigate": "Scroll & Navigate",
-    "scroll_desktop_launchpad": "Desktop & Launchpad", "scroll_zoom": "Zoom In or Out",
-    "scroll_spaces": "Switch Spaces", "scroll_volume": "Volume",
+    "scroll_desktop_launchpad": "Desktop & Launchpad", "scroll_spaces": "Move Between Spaces",
+    "scroll_zoom": "Zoom In or Out", "scroll_horizontal": "Horizontal Scroll", "scroll_rotate": "Rotate",
+    "scroll_swift": "Swift Scroll", "scroll_precise": "Precise Scroll",
+    "default_click": "Default Click", "launcher": "Open Launcher", "clipboard": "Clipboard History", "scroll_volume": "Volume",
 ]
 
-/// The actions a trigger can take (drag and scroll have their own).
-func mouseActionCatalog(trigger: String, button: Int, apps: [AppHotkey], snaps: [SnapRow]) -> [ActionEntry] {
-    let named = { (id: String) in ActionEntry.action(id, namedMouseActions[id] ?? id) }
+/// Mac Mouse Fix 3.1.0's menus (RemapTableTranslator.m: the one-shot, drag
+/// and scroll effects tables), in its order with its separators.
+func mouseActionCatalog(trigger: String) -> [ActionEntry] {
+    let n = { (id: String) in ActionEntry.action(id, namedMouseActions[id] ?? id) }
     switch trigger {
-    case "drag": return ["drag_spaces", "drag_navigate"].map(named)
-    case "scroll": return ["scroll_desktop_launchpad", "scroll_zoom", "scroll_spaces", "scroll_volume"].map(named)
+    case "drag":
+        return [n("drag_spaces"), n("drag_navigate")]
+    case "scroll":
+        return [n("scroll_desktop_launchpad"), n("scroll_spaces"), .divider,
+                n("scroll_zoom"), n("scroll_horizontal"), n("scroll_rotate"), .divider,
+                n("scroll_swift"), n("scroll_precise")]
     default:
-        var e: [ActionEntry] = []
-        if button == 3 { e += [named("default_click"), .divider] }
-        e += ["look_up", "smart_zoom", "mission_control", "app_expose", "show_desktop", "launchpad"].map(named)
-        e += [.divider, named("back"), named("forward"), .divider, .recordKey]
-        e.append(.submenu("Special key", ["escape", "delete", "forwarddelete", "return", "tab", "space"].map { k in
-            .action("key:" + k, Core.glyphs(k).joined())
-        }))
-        e += [named("launcher"), named("clipboard")]
-        e.append(.submenu("Window", snaps.map { .action($0.id, $0.title) }))
-        e.append(.submenu("Open app", apps.map { .action("app:" + $0.bundle_id, $0.name) } + (apps.isEmpty ? [] : [.divider]) + [.chooseApp]))
-        return e
+        return [n("look_up"), n("smart_zoom"), n("middle_click"), .divider,
+                n("back"), n("forward"), .divider,
+                n("mission_control"), n("app_expose"), n("show_desktop"), .divider,
+                n("launchpad"), .divider,
+                n("move_left_space"), n("move_right_space"), .divider,
+                .recordKey]
     }
 }
 
@@ -750,7 +751,7 @@ struct ActionMenu: View {
     let snaps = Core.snaps()
     var body: some View {
         Menu {
-            entries(mouseActionCatalog(trigger: trigger, button: button, apps: model.config.apps, snaps: snaps))
+            entries(mouseActionCatalog(trigger: trigger))
         } label: {
             HStack(spacing: 4) {
                 Text(current.map { mouseActionTitle($0, snaps: snaps) } ?? "Choose…")
@@ -778,14 +779,12 @@ struct ActionMenu: View {
                 Button { pick(id) } label: {
                     if id == current { Label(title, systemImage: "checkmark") } else { Text(title) }
                 }
-            case let .submenu(title, sub):
-                Menu(title) { entries(sub) }
             case .divider:
                 Divider()
             case .recordKey:
-                Button("Keyboard shortcut…") { pick("key:") }
-            case .chooseApp:
-                Button("Other app…") { pick("app:") }
+                Button { pick("key:") } label: {
+                    if current?.hasPrefix("key:") == true { Label("Keyboard Shortcut…", systemImage: "checkmark") } else { Text("Keyboard Shortcut…") }
+                }
             }
         })
     }
@@ -794,10 +793,13 @@ struct ActionMenu: View {
 /// The same menu as an NSMenu at the pointer: opened right after a capture.
 final class ActionMenuPopup: NSObject {
     private let pick: (String) -> Void
+    /// The row's action, shown with a checkmark like Mac Mouse Fix.
+    private var current: String?
     private init(_ pick: @escaping (String) -> Void) { self.pick = pick }
 
-    static func show(_ entries: [ActionEntry], pick: @escaping (String) -> Void) {
+    static func show(_ entries: [ActionEntry], current: String?, pick: @escaping (String) -> Void) {
         let handler = ActionMenuPopup(pick)
+        handler.current = current
         let menu = handler.build(entries)
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)   // returns when it closes
         withExtendedLifetime(handler) {}
@@ -809,13 +811,8 @@ final class ActionMenuPopup: NSObject {
         for e in entries {
             switch e {
             case let .action(id, title): menu.addItem(item(title, id))
-            case let .submenu(title, sub):
-                let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                i.submenu = build(sub)
-                menu.addItem(i)
             case .divider: menu.addItem(.separator())
-            case .recordKey: menu.addItem(item("Keyboard shortcut…", "key:"))
-            case .chooseApp: menu.addItem(item("Other app…", "app:"))
+            case .recordKey: menu.addItem(item("Keyboard Shortcut…", "key:"))
             }
         }
         return menu
@@ -825,6 +822,8 @@ final class ActionMenuPopup: NSObject {
         let i = NSMenuItem(title: title, action: #selector(fire(_:)), keyEquivalent: "")
         i.target = self
         i.representedObject = id
+        let on = id == current || (id == "key:" && current?.hasPrefix("key:") == true)
+        i.state = on ? .on : .off
         return i
     }
 
@@ -847,10 +846,6 @@ struct MouseTab: View {
     /// What an action pick does for button + trigger (replaces what it had).
     func pick(_ a: String, button: Int, trigger: String) {
         if a == "key:" { model.startRecording(SettingsModel.mouseTarget(button, trigger)); return }
-        if a == "app:" {
-            chooseApp { _, id, _ in model.setMouse(button, trigger, "app:" + id) }
-            return
-        }
         model.setMouse(button, trigger, a)
     }
 
@@ -860,8 +855,7 @@ struct MouseTab: View {
         model.stopRecording()
         let current = model.mouseAction(button, trigger)
         if current == nil { model.pending = PendingBinding(button: button, trigger: trigger) }
-        let entries = mouseActionCatalog(trigger: trigger, button: button, apps: model.config.apps, snaps: snaps)
-        ActionMenuPopup.show(entries) { pick($0, button: button, trigger: trigger) }
+        ActionMenuPopup.show(mouseActionCatalog(trigger: trigger), current: current) { pick($0, button: button, trigger: trigger) }
     }
 
     /// Rows per button: the bindings plus a pending capture.

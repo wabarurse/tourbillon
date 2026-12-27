@@ -217,8 +217,15 @@ fn perform_on_main(action: &MouseAction, hide_if_frontmost: bool) {
         MouseAction::Launchpad => system_actions::launchpad(),
         MouseAction::Back => system_actions::back_forward(false),
         MouseAction::Forward => system_actions::back_forward(true),
+        MouseAction::MoveLeftSpace => system_actions::post_symbolic_hot_key(shk::SPACE_LEFT),
+        MouseAction::MoveRightSpace => system_actions::post_symbolic_hot_key(shk::SPACE_RIGHT),
         // Handled by the processor (replays) or not click actions.
         MouseAction::DefaultClick
+        | MouseAction::MiddleClick
+        | MouseAction::ScrollHorizontal
+        | MouseAction::ScrollRotate
+        | MouseAction::ScrollSwift
+        | MouseAction::ScrollPrecise
         | MouseAction::DragSpaces
         | MouseAction::DragNavigate
         | MouseAction::ScrollDesktopLaunchpad
@@ -271,6 +278,8 @@ fn run_effects(ctx: &Ctx, effects: Vec<Effect>, hide_if_frontmost: bool) {
             }
             Effect::Pan { dx, dy } => system_actions::pan(dx, dy),
             Effect::Magnify { amount, phase } => system_actions::magnify(amount, phase),
+            Effect::Rotate { amount, phase } => system_actions::rotate(amount, phase),
+            Effect::Lines { v, h } => system_actions::scroll_lines(v, h),
         }
     }
 }
