@@ -169,8 +169,8 @@ Snapping commands act on the window that was frontmost before the panel opened.
 
 **Settings** (⚙ in the notch band, ⌘, or `/settings`; double-clicking the app also opens it): General
 (browser, launcher/clipboard hotkeys, Caps Lock as ✦, launch at login), App Shortcuts,
-Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear), Performance
-(accent, extras, command-line tool). Everything is
+Snapping, Clipboard (history size, skip concealed/password items, ignored apps, clear), Mouse (wheel
+direction, linear scrolling, button bindings), Performance (accent, extras, command-line tool). Everything is
 stored in `~/.config/tourbillon/shortcuts.toml` — the same file `tourbillon-keys` reads — in extra
 sections the daemon ignores:
 
@@ -192,6 +192,59 @@ accent = false              # one accent colour for ≥ 80 °C / ≥ 90 % load
 extras = []                 # thermal, fan, load, procs
 ```
 
+**Mouse** (the Mac Mouse Fix features, app only):
+
+```toml
+[mouse]
+reverse_wheel = false       # flip mouse wheels only; trackpads and Magic Mouse are untouched
+linear_wheel = false        # every notch scrolls exactly wheel_lines: no acceleration, no inertia
+wheel_lines = 3             # 3 lines = 30 px per notch
+hold_ms = 250               # for older double_click / hold bindings
+double_click_ms = 260
+
+[[mouse.buttons]]
+button = 3                  # 3 = middle, 4, 5, … up to 32 (left/right can't be bound)
+trigger = "drag"            # click | drag | scroll  (double_click / hold from older configs still work)
+action = "drag_spaces"
+```
+
+Actions per trigger:
+
+| Trigger | Actions |
+|---|---|
+| `click` | `look_up` (Look Up; Quick Look in Finder), `smart_zoom`, `middle_click`, `back`, `forward`, `mission_control`, `app_expose` (Application Windows), `show_desktop`, `launchpad` (Apps on macOS 26), `move_left_space`, `move_right_space`, `key:<shortcut>` |
+| `drag` | `drag_spaces` (up = Mission Control, down = Application Windows, left/right = switch Space), `drag_navigate` (drag pans the content) |
+| `scroll` | `scroll_desktop_launchpad`, `scroll_spaces`, `scroll_zoom` (pinch zoom), `scroll_horizontal`, `scroll_rotate`, `scroll_swift` (12 lines a notch), `scroll_precise` (4 px a notch) |
+
+These are Mac Mouse Fix 3.1.0's menus. Older configs may also use `snap:<action>`, `app:<bundle id>`,
+`launcher`, `clipboard`, `default_click` and `scroll_volume`: they still load and work, but Settings no
+longer offers them.
+
+In Settings › Mouse, hover the "+" area and click, drag or scroll with a button to add a binding.
+Mission Control, Application Windows, Show Desktop, Look Up and switching Spaces press the keyboard shortcut macOS
+has for them (if one is off or unbound, it is turned on with an out-of-reach key first, like Mac Mouse
+Fix). Smart Zoom, zoom and rotate are synthetic gesture events.
+
+A wheel tick is an event with `IsContinuous == 0`, no scroll phase and no momentum phase; it is edited in
+place by an HID-level event tap (its own thread, separate from the keyboard tap). Buttons without a
+binding pass untouched. A bound button's press waits to see what you do: moving it 7 px starts its drag
+action (the pointer stays put) or, without one, a normal drag; turning the wheel runs its scroll action;
+releasing runs its click action, or replays the click where and with the modifiers it was pressed. A
+button with only a click binding fires on press. A mistake in `[mouse]` (including an unknown key) only resets the
+mouse settings: the error shows in Settings, the Mouse controls are locked until it's fixed, and the
+section's keys and values are written back unchanged (comments inside it are not kept).
+
+Settings saves are patches: only the values you changed are written, onto the file as it is on disk at that
+moment, so values you edited by hand while the app runs are kept. If something you change was also
+changed in the file meanwhile (say an app added by hand), nothing is written and Settings reloads from the
+file so you can redo it. Every save rewrites the whole file, though: comments and keys Tourbillon doesn't
+know are dropped (except inside an invalid `[mouse]`, see above). Saves are atomic (a temporary file, synced,
+renamed over the old one), keep the file's permissions, and write through a symlinked `shortcuts.toml` to
+its target; a symlink to a missing file is refused. A file that doesn't parse is never written (Retry
+re-reads it; until then the app keeps its current settings). The mouse tap doesn't look for other apps;
+it needs only Accessibility. If another mouse tool (e.g. Mac Mouse Fix) also remaps the same buttons or
+the wheel, turn one of them off. Keys pressed by a button are not seen by Tourbillon's own shortcuts.
+
 Clipboard history and usage counts live in `~/Library/Application Support/Tourbillon/` (images are kept
 in memory only).
 
@@ -199,8 +252,8 @@ in memory only).
 launcher hotkeys in it (so `hyper+space` works too). It stays paused while Gecko is running (and resumes
 when Gecko quits), and until Accessibility is granted to Tourbillon.app. Don't run `tourbillon-keys run`
 at the same time. Caps Lock's remap is undone when the app quits. The app never sends Escape for a lone Caps tap
-(`hyper_tap_escape` only affects `tourbillon-keys`). A menu bar icon offers Open Launcher, Clipboard History,
-Settings… and Quit.
+(`hyper_tap_escape` only affects `tourbillon-keys`). The menu bar icon offers Settings… and Quit Tourbillon
+(the launcher and clipboard keep their hotkeys).
 
 Testing knobs: `--no-keys` (no tap, no caps remap), `--show[=query]`, `--settings[=tab]`,
 `TOURBILLON_CONFIG=/path/shortcuts.toml`, `TOURBILLON_DATA_DIR=…`, `TOURBILLON_SLOW=8` (slow-motion

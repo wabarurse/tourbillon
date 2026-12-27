@@ -212,16 +212,25 @@ pub fn perform(action: &HotkeyAction, config: &KeysConfig, mtm: MainThreadMarker
             }
         }
         HotkeyAction::Snap(snap) => perform_snap(*snap, mtm, dry_run),
-        HotkeyAction::External(id) => {
-            if let Some(cb) = EXTERNAL_CALLBACK.get() {
-                cb(*id);
-            }
-        }
+        HotkeyAction::External(id) => fire_external(*id),
     }
 }
 
 static EXTERNAL_CALLBACK: std::sync::OnceLock<Box<dyn Fn(u32) + Send + Sync>> =
     std::sync::OnceLock::new();
+
+/// Register the callback for bindings owned by the embedding app. Only the
+/// first registration counts.
+pub fn set_external_callback(cb: Box<dyn Fn(u32) + Send + Sync>) {
+    let _ = EXTERNAL_CALLBACK.set(cb);
+}
+
+/// Run the embedding app's binding `id` (see [`set_external_callback`]).
+pub fn fire_external(id: u32) {
+    if let Some(cb) = EXTERNAL_CALLBACK.get() {
+        cb(id);
+    }
+}
 
 /// Run one snap action on the focused window.
 pub fn perform_snap(action: SnapAction, mtm: MainThreadMarker, dry_run: bool) {
@@ -249,11 +258,11 @@ pub fn perform_snap(action: SnapAction, mtm: MainThreadMarker, dry_run: bool) {
 
 /// `CFRunLoop` is thread safe for `perform_block`/`wake_up`, which is all
 /// the tap thread does with the main run loop.
-struct SendRunLoop(CFRetained<CFRunLoop>);
+pub(crate) struct SendRunLoop(pub(crate) CFRetained<CFRunLoop>);
 unsafe impl Send for SendRunLoop {}
 
 impl SendRunLoop {
-    fn into_inner(self) -> CFRetained<CFRunLoop> {
+    pub(crate) fn into_inner(self) -> CFRetained<CFRunLoop> {
         self.0
     }
 }
@@ -273,7 +282,7 @@ struct TapContext {
     main_loop: CFRetained<CFRunLoop>,
 }
 
-fn event_mask(types: &[CGEventType]) -> CGEventMask {
+pub(crate) fn event_mask(types: &[CGEventType]) -> CGEventMask {
     types.iter().fold(0, |m, t| m | (1 << t.0))
 }
 
@@ -403,7 +412,7 @@ impl Daemon {
     ) -> Result<Daemon, DaemonError> {
         let _mtm = MainThreadMarker::new().ok_or(DaemonError::NotMainThread)?;
         if let Some(cb) = on_external {
-            let _ = EXTERNAL_CALLBACK.set(cb);
+            set_external_callback(cb);
         }
         for c in config.conflicts() {
             warn!(

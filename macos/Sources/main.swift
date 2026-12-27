@@ -32,11 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PerfModel.shared.config = Core.config()?.perf ?? .defaults
 
         let si = StatusItemController()
-        // Defer so the menu has closed (and focus settled) before the panel opens.
-        // Wait until menu tracking has fully ended, otherwise the panel loses key
-        // status as the menu closes and hides itself again.
-        si.onLauncher = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.search) } }
-        si.onClipboard = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.launcher.show(.clip) } }
         si.onSettings = { [weak self] in self?.showSettings(nil) }
         statusItem = si
         settings.model.onApplied = { [weak self] c in
@@ -49,8 +44,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timers.append(Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in Core.clipSave() })
         // Accessibility may be granted later: re-check while the tap isn't running.
         timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            guard let self, !noKeys, !Core.keysRunning() else { return }
-            if AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
+            guard let self, !noKeys else { return }
+            if !Core.keysRunning() && AXIsProcessTrusted() && !self.geckoRunning() { self.refreshKeys() }
+            // The mouse tap needs Accessibility too: start it once granted
+            // (mouse only, so a held hyper key is never reset).
+            if AXIsProcessTrusted(), let st = Core.keysStatus(), st.mouse_wanted == true, st.mouse_running != true {
+                Core.mouseRefresh()
+                self.settings.model.refreshStatus()
+            } else if self.settings.model.isStale {
+                // The core re-read the file (Retry, Gecko): reload Settings.
+                self.settings.model.refreshStatus()
+            }
         })
         for t in timers { RunLoop.main.add(t, forMode: .common) }
 
@@ -58,7 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
                 let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                if app?.bundleIdentifier == "app.gecko.Gecko" && !noKeys { self?.refreshKeys() }
+                guard !noKeys else { return }
+                if app?.bundleIdentifier == "app.gecko.Gecko" { self?.refreshKeys() }
             }
         }
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in

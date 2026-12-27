@@ -19,10 +19,12 @@ use serde_json::json;
 
 use crate::app::Actions;
 use crate::clipboard::{ClipHistory, Watcher, now_secs};
-use crate::config::KeysConfig;
+use crate::config::{ConfigStore, KeysConfig};
 use crate::gecko::GeckoConfig;
-use crate::hotkeys::Daemon;
+use crate::hotkeys::{self, Daemon};
 use crate::launcher::{Launcher, shortcut_glyphs, snap_rows};
+use crate::mouse::CaptureDetector;
+use crate::mouse_tap::MouseDaemon;
 use crate::pasteboard::PasteboardItem;
 use crate::shortcuts::{CG_FLAG_COMMAND, Modifiers, Shortcut};
 use crate::snap::SnapAction;
@@ -36,9 +38,8 @@ pub const HOTKEY_CLIPBOARD: u32 = 2;
 const REINDEX_AFTER: Duration = Duration::from_secs(120);
 
 struct State {
-    config_path: PathBuf,
-    config: KeysConfig,
-    config_error: Option<String>,
+    /// The config, its file, its error and its generation.
+    store: ConfigStore,
     launcher: Launcher,
     indexed_at: Instant,
     usage_path: PathBuf,
@@ -49,6 +50,10 @@ struct State {
     daemon: Option<Daemon>,
     remapped: bool,
     keys_note: Option<String>,
+    mouse: Option<MouseDaemon>,
+    mouse_note: Option<String>,
+    /// Settings' button-capture field.
+    capture: CaptureDetector,
     asked_trust: bool,
     no_keys: bool,
 }
@@ -101,7 +106,10 @@ fn config_path() -> PathBuf {
 fn load_config(path: &std::path::Path) -> (KeysConfig, Option<String>) {
     if path.exists() {
         return match KeysConfig::load(path) {
-            Ok(c) => (c, None),
+            Ok(c) => {
+                let err = c.mouse_error();
+                (c, err)
+            }
             Err(e) => {
                 warn!("{e}");
                 (KeysConfig::default(), Some(e.to_string()))
@@ -118,11 +126,15 @@ fn load_config(path: &std::path::Path) -> (KeysConfig, Option<String>) {
     (KeysConfig::default(), None)
 }
 
-pub fn gecko_running() -> bool {
+fn app_running(bundle_id: &str) -> bool {
     !objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(
-        &objc2_foundation::NSString::from_str("app.gecko.Gecko"),
+        &objc2_foundation::NSString::from_str(bundle_id),
     )
     .is_empty()
+}
+
+pub fn gecko_running() -> bool {
+    app_running("app.gecko.Gecko")
 }
 
 fn extra_bindings(cfg: &KeysConfig) -> Vec<(Shortcut, u32)> {
@@ -149,21 +161,63 @@ fn fire_hotkey(id: u32) {
 }
 
 impl State {
+    fn sync(&mut self) {
+        self.sync_keys();
+        self.sync_mouse();
+    }
+
+    /// Accessibility, showing the system prompt the first time it's missing.
+    fn trusted(&mut self) -> bool {
+        if window::is_trusted() {
+            return true;
+        }
+        if !self.asked_trust {
+            self.asked_trust = true;
+            window::request_trust();
+        }
+        false
+    }
+
+    /// Start, update or stop the mouse tap to match `[mouse]` and
+    /// Accessibility. Other apps are never checked for.
+    fn sync_mouse(&mut self) {
+        let want = !self.no_keys && self.store.config.mouse.wants_tap();
+        let blocker = if !want {
+            None
+        } else if !self.trusted() {
+            Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
+        } else {
+            None
+        };
+        self.mouse_note = blocker;
+        if !want || self.mouse_note.is_some() {
+            if let Some(d) = self.mouse.take() {
+                d.stop();
+            }
+            return;
+        }
+        let hide = self.store.config.hide_if_frontmost;
+        if let Some(d) = self.mouse.as_mut() {
+            d.update(&self.store.config.mouse, hide);
+            return;
+        }
+        match MouseDaemon::start(self.store.config.mouse.clone(), hide) {
+            Ok(d) => self.mouse = Some(d),
+            Err(e) => self.mouse_note = Some(e.to_string()),
+        }
+    }
+
     /// Start, update or stop the keyboard tap to match the config and the
     /// environment (Gecko running, Accessibility).
     fn sync_keys(&mut self) {
-        let want = !self.no_keys && self.config.enabled;
+        let want = !self.no_keys && self.store.config.enabled;
         let blocker = if self.no_keys {
             Some("Keyboard features disabled (--no-keys)".to_string())
-        } else if !self.config.enabled {
+        } else if !self.store.config.enabled {
             Some("Keyboard features are off (enabled = false)".to_string())
         } else if gecko_running() {
             Some("Paused while Gecko is running. Quit Gecko to use Tourbillon's hyper key, app shortcuts and snapping.".to_string())
-        } else if !window::is_trusted() {
-            if !self.asked_trust {
-                self.asked_trust = true;
-                window::request_trust();
-            }
+        } else if !self.trusted() {
             Some("Needs Accessibility permission (System Settings → Privacy & Security → Accessibility → Tourbillon).".to_string())
         } else {
             None
@@ -180,14 +234,14 @@ impl State {
             self.keys_note = blocker;
             return;
         }
-        if self.config.hyper_key != self.remapped {
-            match hyper::set_caps_remap(self.config.hyper_key) {
-                Ok(()) => self.remapped = self.config.hyper_key,
+        if self.store.config.hyper_key != self.remapped {
+            match hyper::set_caps_remap(self.store.config.hyper_key) {
+                Ok(()) => self.remapped = self.store.config.hyper_key,
                 Err(e) => warn!("hidutil: {e}"),
             }
         }
-        let extra = extra_bindings(&self.config);
-        let keys_config = app_keys_config(&self.config);
+        let extra = extra_bindings(&self.store.config);
+        let keys_config = app_keys_config(&self.store.config);
         if let Some(d) = self.daemon.as_mut() {
             d.update(keys_config, Some(extra));
             self.keys_note = None;
@@ -215,9 +269,13 @@ impl State {
             "trusted": window::is_trusted(),
             "gecko_running": gecko_running(),
             "hyper_remapped": self.remapped,
-            "config_path": self.config_path.to_string_lossy(),
-            "config_exists": self.config_path.exists(),
-            "config_error": self.config_error,
+            "mouse_running": self.mouse.is_some(),
+            "mouse_wanted": !self.no_keys && self.store.config.mouse.wants_tap(),
+            "mouse_note": self.mouse_note,
+            "config_path": self.store.path.to_string_lossy(),
+            "config_exists": self.store.path.exists(),
+            "config_error": self.store.error,
+            "mouse_config_error": self.store.config.mouse_error(),
             "history_count": self.history.len(),
         })
     }
@@ -271,9 +329,7 @@ pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
         config_path.display()
     );
     let mut state = State {
-        config_path,
-        config,
-        config_error,
+        store: ConfigStore::new(config_path, config, config_error),
         launcher,
         indexed_at: Instant::now(),
         usage_path,
@@ -284,10 +340,15 @@ pub extern "C" fn tb_init(no_keys: bool) -> *mut c_char {
         daemon: None,
         remapped: false,
         keys_note: None,
+        mouse: None,
+        mouse_note: None,
+        capture: CaptureDetector::default(),
         asked_trust: false,
         no_keys,
     };
-    state.sync_keys();
+    // Launcher actions of mouse buttons need it even with the keyboard tap off.
+    hotkeys::set_external_callback(Box::new(fire_hotkey));
+    state.sync();
     let status = state.status();
     STATE.with(|s| *s.borrow_mut() = Some(state));
     out_json(&status)
@@ -299,6 +360,9 @@ pub extern "C" fn tb_shutdown() {
     with_state(|s| {
         if let Some(d) = s.daemon.take() {
             d.stop();
+        }
+        if let Some(m) = s.mouse.take() {
+            m.stop();
         }
         if s.remapped && !gecko_running() {
             let _ = hyper::set_caps_remap(false);
@@ -346,7 +410,7 @@ pub extern "C" fn tb_reindex(force: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_query(q: *const c_char) -> *mut c_char {
     let q = unsafe { input(q) };
-    let r = with_state(|s| s.launcher.query(&q, &s.config)).unwrap_or_default();
+    let r = with_state(|s| s.launcher.query(&q, &s.store.config)).unwrap_or_default();
     out_json(&r)
 }
 
@@ -433,7 +497,7 @@ fn activate(id: &str, pid: i32) -> Result<Option<String>, String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_snap_list(q: *const c_char) -> *mut c_char {
     let q = unsafe { input(q) };
-    let rows = with_state(|s| snap_rows(&q, &s.config)).unwrap_or_default();
+    let rows = with_state(|s| snap_rows(&q, &s.store.config)).unwrap_or_default();
     out_json(&rows)
 }
 
@@ -443,7 +507,7 @@ pub unsafe extern "C" fn tb_snap_list(q: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_clip_poll() -> bool {
     with_state(|s| {
-        let changed = s.watcher.poll(&mut s.history, &s.config.clipboard);
+        let changed = s.watcher.poll(&mut s.history, &s.store.config.clipboard);
         if changed {
             s.history_dirty = true;
         }
@@ -540,23 +604,37 @@ pub extern "C" fn tb_post_paste() {
 /// The whole `shortcuts.toml` as JSON (shortcuts as strings like "hyper+c").
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_config_get() -> *mut c_char {
-    let v = with_state(|s| serde_json::to_value(&s.config).unwrap_or_default()).unwrap_or_default();
+    let v = with_state(|s| serde_json::to_value(&s.store.config).unwrap_or_default())
+        .unwrap_or_default();
     out_json(&v)
 }
 
-/// Replace the config (JSON in the shape of [`tb_config_get`]), save it to
-/// `shortcuts.toml` and apply it. Returns `{"ok":bool,"message":…}`.
+/// [`ConfigStore::generation`]: reload Settings when it changes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tb_config_set(j: *const c_char) -> *mut c_char {
+pub extern "C" fn tb_config_generation() -> u64 {
+    with_state(|s| s.store.generation).unwrap_or(0)
+}
+
+/// Save a change from Settings. `j` is the whole config (JSON in the shape
+/// of [`tb_config_get`]) as the window has it, based on the snapshot of
+/// `generation`; only what differs from that snapshot is applied, to the
+/// file as it is on disk now (see [`KeysConfig::patch_file`]), then the
+/// result is saved and applied. A stale generation is refused (the window
+/// reloads and the user tries again). Returns `{"ok":bool,"message":…}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tb_config_set(j: *const c_char, generation: u64) -> *mut c_char {
     let j = unsafe { input(j) };
     let res = with_state(|s| -> Result<(), String> {
-        let cfg: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
-        cfg.save(&s.config_path).map_err(|e| e.to_string())?;
-        s.history.set_limit(cfg.clipboard.history);
-        s.config = cfg;
-        s.config_error = None;
-        s.sync_keys();
-        Ok(())
+        let incoming: KeysConfig = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        let before = s.store.generation;
+        let saved = s.store.save(&incoming, generation);
+        // Also on a refused save that switched to the file (a conflict):
+        // the taps, hotkeys and history must run what the store now has.
+        if s.store.generation != before {
+            s.history.set_limit(s.store.config.clipboard.history);
+            s.sync();
+        }
+        saved
     })
     .unwrap_or_else(|| Err("not initialised".into()));
     out_json(&match res {
@@ -588,6 +666,13 @@ pub extern "C" fn tb_shortcut_make(key_code: u16, mods: u8) -> *mut c_char {
     }
 }
 
+/// Like [`tb_shortcut_make`] but any key is allowed (a mouse button can
+/// press a bare key like Escape).
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_key_make(key_code: u16, mods: u8) -> *mut c_char {
+    out(Shortcut::new(key_code, Modifiers::from_bits(mods & 15)).to_string())
+}
+
 /// `[key_code, mods]` of a shortcut string, mods in Gecko's bits; `null` if invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb_shortcut_parse(s: *const c_char) -> *mut c_char {
@@ -606,11 +691,66 @@ pub extern "C" fn tb_set_hotkey_callback(cb: Option<extern "C" fn(u32)>) {
     HOTKEY_CB.store(p, Ordering::SeqCst);
 }
 
-/// Re-check Gecko / Accessibility and start or stop the tap. Returns status JSON.
+/// Re-check Gecko (keyboard only) / Accessibility and start or stop both
+/// taps. Returns status JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb_keys_refresh() -> *mut c_char {
     let v = with_state(|s| {
-        s.sync_keys();
+        // A broken file may have been fixed by hand since: read it again.
+        // Still broken: keep the settings the app runs with.
+        if s.store.reread_if_broken() {
+            s.history.set_limit(s.store.config.clipboard.history);
+        }
+        s.sync();
+        s.status()
+    })
+    .unwrap_or_default();
+    out_json(&v)
+}
+
+/// The pointer entered (true) or left (false) Settings' button-capture
+/// field: while true the mouse tap lets presses through untouched, so
+/// existing bindings don't fire and the window sees the button.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_set_capturing(on: bool) {
+    crate::mouse_tap::CAPTURING.store(on, Ordering::Relaxed);
+    with_state(|s| s.capture.reset());
+}
+
+/// Feed the capture field: `kind` 0 = button down, 1 = up, 2 = drag (the
+/// pointer is at `x`, `y`, window points), 3 = wheel; `button` 3 = middle.
+/// Returns `{"button":4,"trigger":"click"|"drag"|"scroll"}` once a gesture
+/// is recognised, else `{}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_capture(kind: u8, button: u8, x: f64, y: f64) -> *mut c_char {
+    let v = with_state(|s| {
+        let c = &mut s.capture;
+        let done = match kind {
+            0 => {
+                c.down(button, x, y);
+                None
+            }
+            1 => c.up(button),
+            2 => c.drag(x, y),
+            _ => c.scroll(),
+        };
+        match done {
+            Some((button, trigger)) => json!({"button": button, "trigger": trigger}),
+            None => json!({}),
+        }
+    })
+    .unwrap_or_default();
+    out_json(&v)
+}
+
+/// Re-check only the mouse tap (leaves the keyboard tap and a held hyper
+/// key alone): the app calls it while the tap should run but doesn't yet,
+/// e.g. until Accessibility is granted. A no-op when nothing changed.
+/// Returns status JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_mouse_refresh() -> *mut c_char {
+    let v = with_state(|s| {
+        s.sync_mouse();
         s.status()
     })
     .unwrap_or_default();

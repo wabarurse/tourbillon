@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::mouse::MouseConfig;
 use crate::shortcuts::Shortcut;
 use crate::snap::SnapAction;
 
@@ -92,6 +93,10 @@ pub struct KeysConfig {
     /// Performance monitor (the island's Performance panel).
     #[serde(default)]
     pub perf: PerfConfig,
+    /// Mouse buttons and scroll wheel (Tourbillon.app); see [`crate::mouse`].
+    /// A bad section falls back to the defaults without failing the rest.
+    #[serde(default, deserialize_with = "crate::mouse::lenient")]
+    pub mouse: MouseConfig,
 }
 
 fn default_launcher_hotkey() -> Shortcut {
@@ -204,6 +209,7 @@ impl Default for KeysConfig {
             launcher: LauncherConfig::default(),
             clipboard: ClipboardConfig::default(),
             perf: PerfConfig::default(),
+            mouse: MouseConfig::default(),
         }
     }
 }
@@ -272,6 +278,213 @@ pub enum ConfigError {
     Exists(PathBuf),
 }
 
+/// Why [`KeysConfig::patch_file`] refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveRefused {
+    /// The mouse settings sent by Settings don't parse.
+    #[error("Not saved: invalid mouse settings ({0})")]
+    InvalidMouse(String),
+    /// The change touches `[mouse]`, but the file's `[mouse]` is invalid:
+    /// editing it from Settings would replace it with the defaults.
+    /// Carries the file as it is now, for the store to switch to.
+    #[error("Not saved: fix [mouse] in the file first ({error}), then click Retry.")]
+    MouseLocked {
+        error: String,
+        disk: Box<KeysConfig>,
+    },
+    /// A value this save changes was also changed in the file since the
+    /// window loaded it (e.g. an app added by hand). Nothing is written;
+    /// carries the file as it is now, for the store to switch to.
+    #[error(
+        "Not saved: the settings were reloaded from the file (it was edited meanwhile). Try again."
+    )]
+    Conflict(Box<KeysConfig>),
+    #[error("Not saved: {0}. Fix the file, then click Retry in General.")]
+    Unparseable(ConfigError),
+    #[error("Not saved: {0}")]
+    Other(String),
+}
+
+/// The config a running app works with, its file and the state of both.
+/// Every change of `config` bumps `generation`; the Settings window loads
+/// `config` together with `generation` and sends that generation back with
+/// each save, so a save based on an outdated snapshot is refused instead of
+/// writing stale values.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    pub path: PathBuf,
+    pub config: KeysConfig,
+    /// Shown in Settings next to Retry; while set, Retry re-reads the file.
+    pub error: Option<String>,
+    pub generation: u64,
+}
+
+impl ConfigStore {
+    pub fn new(path: PathBuf, config: KeysConfig, error: Option<String>) -> Self {
+        Self {
+            path,
+            config,
+            error,
+            generation: 1,
+        }
+    }
+
+    /// Save a change from Settings: `incoming` is the window's config,
+    /// loaded at `generation`. Only what it changed is written, onto the
+    /// file as it is now ([`KeysConfig::patch_file`]); then it is the
+    /// running config. A broken file sets [`Self::error`] (so Retry shows
+    /// and re-reads it).
+    pub fn save(&mut self, incoming: &KeysConfig, generation: u64) -> Result<(), String> {
+        if generation != self.generation {
+            return Err(
+                "Not saved: the settings were reloaded from the file meanwhile. Try again.".into(),
+            );
+        }
+        let cfg = KeysConfig::patch_file(&self.config, incoming, &self.path).map_err(|e| {
+            match &e {
+                // Shows Retry, and makes Retry re-read the file.
+                SaveRefused::Unparseable(err) => self.error = Some(err.to_string()),
+                // Run with the file as it is now; the window reloads (new
+                // generation) and shows it, locked if [mouse] is invalid.
+                SaveRefused::Conflict(disk) | SaveRefused::MouseLocked { disk, .. } => {
+                    self.config = (**disk).clone();
+                    self.error = self.config.mouse_error();
+                    self.generation += 1;
+                }
+                SaveRefused::InvalidMouse(_) | SaveRefused::Other(_) => {}
+            }
+            e.to_string()
+        })?;
+        cfg.save(&self.path).map_err(|e| e.to_string())?;
+        self.error = cfg.mouse_error();
+        self.config = cfg;
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Re-read the file if it had an error (it may have been fixed by hand).
+    /// Still broken: the running config stays. Returns whether `config`
+    /// changed.
+    pub fn reread_if_broken(&mut self) -> bool {
+        if self.error.is_none() {
+            return false;
+        }
+        let before = self.config.clone();
+        self.error = KeysConfig::reload(&self.path, &mut self.config);
+        let changed = self.config != before;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+}
+
+/// One changed value: its JSON path and the new value (`None` = removed).
+type Change = (Vec<String>, Option<serde_json::Value>);
+
+/// The leaves where `new` differs from `old`. Objects are compared key by
+/// key; anything else (arrays such as `apps` or `mouse.buttons`, strings,
+/// numbers) is one value.
+fn json_diff(
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<Change>,
+) {
+    use serde_json::Value::Object;
+    match (old, new) {
+        (Object(a), Object(b)) => {
+            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                path.push(k.clone());
+                match (a.get(k), b.get(k)) {
+                    (Some(x), Some(y)) => json_diff(x, y, path, out),
+                    (_, y) => out.push((path.clone(), y.cloned())),
+                }
+                path.pop();
+            }
+        }
+        _ if old != new => out.push((path.clone(), Some(new.clone()))),
+        _ => {}
+    }
+}
+
+/// The file a save replaces: `path`, or the final target when `path` is a
+/// symlink. A dangling link is an error (replacing it would cut the link).
+fn save_target(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "it is a symlink to a missing or unreachable file ({e}); not replacing the link"
+                ),
+            )
+        }),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` to a new `tmp`, flushed to disk, with `perms` (the old
+/// file's) if given.
+fn write_synced(
+    tmp: &Path,
+    bytes: &[u8],
+    perms: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    if let Some(p) = &perms {
+        // Never wider than the old file, even for a moment.
+        open.mode(p.mode() & 0o777);
+    }
+    let _ = std::fs::remove_file(tmp); // a leftover of a crashed save
+    let mut f = open.open(tmp)?;
+    f.write_all(bytes)?;
+    if let Some(p) = perms {
+        f.set_permissions(p)?;
+    }
+    f.sync_all()
+}
+
+/// The value at `path`, if there is one.
+fn json_get<'a>(v: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
+    path.iter().try_fold(v, |at, k| at.get(k))
+}
+
+fn json_apply(target: &mut serde_json::Value, (path, value): &Change) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut at = target;
+    for p in parents {
+        if !at.is_object() {
+            *at = serde_json::Value::Object(Default::default());
+        }
+        at = at
+            .as_object_mut()
+            .expect("just made an object")
+            .entry(p.clone())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    }
+    if !at.is_object() {
+        *at = serde_json::Value::Object(Default::default());
+    }
+    let obj = at.as_object_mut().expect("just made an object");
+    match value {
+        Some(v) => {
+            obj.insert(last.clone(), v.clone());
+        }
+        None => {
+            obj.remove(last);
+        }
+    }
+}
+
 impl KeysConfig {
     /// `~/.config/tourbillon/shortcuts.toml`, honouring `$XDG_CONFIG_HOME`.
     pub fn default_path() -> PathBuf {
@@ -287,7 +500,15 @@ impl KeysConfig {
     }
 
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
-        let body = toml::to_string_pretty(self)?;
+        let body = match &self.mouse.invalid {
+            None => toml::to_string_pretty(self)?,
+            // Write the user's broken [mouse] back as it was, not the defaults.
+            Some(bad) => {
+                let mut table = toml::Table::try_from(self)?;
+                table.insert("mouse".into(), bad.raw.clone());
+                toml::to_string_pretty(&table)?
+            }
+        };
         Ok(format!(
             "# tourbillon keyboard shortcuts. Shortcut syntax: [hyper|ctrl|opt|shift|cmd+]...key\n\
              # e.g. \"hyper+g\", \"opt+left\", \"ctrl+opt+shift+right\". See README.md.\n\n{body}"
@@ -300,13 +521,136 @@ impl KeysConfig {
         Self::from_toml(&text).map_err(|e| ConfigError::Toml(path.to_path_buf(), e))
     }
 
-    /// Write the config, creating parent directories.
+    /// Why `[mouse]` was ignored, if it was.
+    pub fn mouse_error(&self) -> Option<String> {
+        self.mouse.invalid.as_ref().map(|bad| {
+            format!(
+                "[mouse] ignored (mouse features use defaults): {}",
+                bad.error
+            )
+        })
+    }
+
+    /// A Settings save is a patch, not a whole-file write. `base` is the
+    /// snapshot the Settings window was given and `incoming` what it sends
+    /// back; only the values that differ between the two are applied, to the
+    /// file as it is on disk *now*. So nothing the user didn't change in
+    /// this save is ever replaced: hand edits since the app read the file
+    /// survive, and stale or default settings in memory never reach disk.
+    /// Returns the config to write and run with.
+    ///
+    /// Refused when the file doesn't parse (nothing to patch, and replacing
+    /// it would drop everything), when `incoming`'s `[mouse]` doesn't parse,
+    /// and when the change touches `[mouse]` while the file's `[mouse]` is
+    /// invalid. An untouched invalid `[mouse]` is written back verbatim.
+    /// A missing file is patched from `base`.
+    pub fn patch_file(
+        base: &KeysConfig,
+        incoming: &KeysConfig,
+        path: &Path,
+    ) -> Result<Self, SaveRefused> {
+        if let Some(bad) = &incoming.mouse.invalid {
+            return Err(SaveRefused::InvalidMouse(bad.error.clone()));
+        }
+        let disk = if path.exists() {
+            Self::load(path).map_err(SaveRefused::Unparseable)?
+        } else {
+            base.clone()
+        };
+        let json =
+            |c: &KeysConfig| serde_json::to_value(c).map_err(|e| SaveRefused::Other(e.to_string()));
+        let mut changes = Vec::new();
+        json_diff(
+            &json(base)?,
+            &json(incoming)?,
+            &mut Vec::new(),
+            &mut changes,
+        );
+        let touches_mouse = changes
+            .iter()
+            .any(|(p, _)| p.first().is_some_and(|k| k == "mouse"));
+        if touches_mouse && let Some(bad) = &disk.mouse.invalid {
+            return Err(SaveRefused::MouseLocked {
+                error: bad.error.clone(),
+                disk: Box::new(disk.clone()),
+            });
+        }
+        let (base_json, disk_json, incoming_json) = (json(base)?, json(&disk)?, json(incoming)?);
+        // A value changed both here and in the file since the window loaded
+        // it: applying ours would silently drop the file's (a whole array,
+        // e.g. apps or mouse.buttons, is one value).
+        let conflict = changes.iter().any(|(p, _)| {
+            let on_disk = json_get(&disk_json, p);
+            on_disk != json_get(&base_json, p) && on_disk != json_get(&incoming_json, p)
+        });
+        if conflict {
+            return Err(SaveRefused::Conflict(Box::new(disk)));
+        }
+        let mut patched = disk_json;
+        for change in &changes {
+            json_apply(&mut patched, change);
+        }
+        let mut out: KeysConfig =
+            serde_json::from_value(patched).map_err(|e| SaveRefused::Other(e.to_string()))?;
+        if !touches_mouse {
+            // Keeps an invalid section's raw text (JSON never carries it).
+            out.mouse = disk.mouse;
+        } else if let Some(bad) = &out.mouse.invalid {
+            return Err(SaveRefused::InvalidMouse(bad.error.clone()));
+        }
+        Ok(out)
+    }
+
+    /// Re-read `path` into a running app's `current` config. Returns the new
+    /// config error. A file that doesn't parse leaves `current` alone (the
+    /// app keeps working as it was, e.g. caps stays as configured); a
+    /// missing file keeps it too.
+    pub fn reload(path: &Path, current: &mut KeysConfig) -> Option<String> {
+        if !path.exists() {
+            // No file, so no broken [mouse] either: unlock the mouse settings.
+            current.mouse.invalid = None;
+            return None;
+        }
+        match Self::load(path) {
+            Ok(c) => {
+                *current = c;
+                current.mouse_error()
+            }
+            Err(e) => Some(e.to_string()),
+        }
+    }
+
+    /// Write the config, creating parent directories. Atomic: written to a
+    /// temporary file next to it, then renamed over it, so a crash or a full
+    /// disk never leaves half a file.
+    ///
+    /// A symlinked file (dotfiles) is written through: the link stays and its
+    /// target is replaced. A link to a missing file is refused rather than
+    /// replaced by a regular file. The file's permissions are kept.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| ConfigError::Write(dir.to_path_buf(), e))?;
+        let err = |p: &Path| {
+            let p = p.to_path_buf();
+            move |e| ConfigError::Write(p, e)
+        };
+        let target = save_target(path).map_err(err(path))?;
+        let dir = target
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(err(dir))?;
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+        let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+        let written = write_synced(&tmp, text.as_bytes(), perms)
+            .and_then(|()| std::fs::rename(&tmp, &target));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::write(path, text).map_err(|e| ConfigError::Write(path.to_path_buf(), e))
+        written.map_err(err(path))
     }
 
     /// Every global binding. When two bindings share a shortcut the first one
@@ -477,6 +821,54 @@ mod tests {
         let text = cfg.to_toml().unwrap();
         assert!(text.contains("[perf]"), "{text}");
         assert_eq!(KeysConfig::from_toml(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn save_writes_through_symlinks_and_keeps_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("tb-config-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let target = dir.join("dotfiles").join("shortcuts.toml");
+        let link = dir.join("shortcuts.toml");
+        let mut cfg = KeysConfig::default();
+        cfg.save(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        // Saving through the link updates the target; the link stays a link.
+        cfg.hide_if_frontmost = true;
+        cfg.save(&link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(KeysConfig::load(&target).unwrap().hide_if_frontmost);
+        // Permissions survive the replace (0600 stays 0600).
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary file is left in either directory.
+        for d in [&dir, &dir.join("dotfiles")] {
+            let tmp = std::fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp-"));
+            assert!(!tmp, "{}", d.display());
+        }
+
+        // A dangling link is refused and left alone, not replaced by a file.
+        std::fs::remove_file(&target).unwrap();
+        assert!(cfg.save(&link).is_err());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
